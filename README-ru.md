@@ -7,11 +7,12 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-purple)
 ![Python](https://img.shields.io/badge/Python-3.*-cyan)
-[![README-en](https://img.shields.io/badge/README-en-orange)](QUICKSTART-ru.md)
 
 **Как скачать:** нажмите на эту кнопку [![Release](https://img.shields.io/github/v/release/BIG-Box-stm/RenPy-Translator_BB?color=brightgreen)](https://github.com/BIG-Box-stm/RenPy-Translator_BB/releases/latest), затем загрузите файл **«Source code (zip)»**.
 
 **Воспользуйтесь краткой инструкцией:** [![Quick Start](https://img.shields.io/badge/Quick_Start_Guide-ru-orange)](QUICKSTART-ru.md) [![Quick Start](https://img.shields.io/badge/Quick_Start_Guide-en-orange)](QUICKSTART-en.md)
+
+**English README version [![README-en](https://img.shields.io/badge/README-en-orange)](QUICKSTART-ru.md)**
 
 </div>
 
