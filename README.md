@@ -7,7 +7,6 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-purple)
 ![Python](https://img.shields.io/badge/Python-3.*-cyan)
-[![README-ru](https://img.shields.io/badge/README-ru-orange)](QUICKSTART-ru.md)
 
 **How to download:** click the button [![Release](https://img.shields.io/github/v/release/BIG-Box-stm/RenPy-Translator_BB?color=brightgreen)](https://github.com/BIG-Box-stm/RenPy-Translator_BB/releases/latest), then download the «Source code (zip)» file.
 
