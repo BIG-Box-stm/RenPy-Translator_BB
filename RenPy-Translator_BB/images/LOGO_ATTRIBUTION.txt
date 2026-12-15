@@ -1,0 +1,23 @@
+Logo Artwork Attribution
+
+Original artwork:
+Ren'Py Eileen and python.svg
+
+Original artist:
+Piroshiki
+
+Source:
+https://commons.wikimedia.org/wiki/File:Ren’Py_Eileen_and_python.svg
+
+Original artwork license:
+MIT License (Expat License)
+
+Copyright © Piroshiki
+
+---
+
+Modifications:
+Adapted and modified for RenPy-Translator_BB.
+
+Modified by:
+BIG-Box-stm
