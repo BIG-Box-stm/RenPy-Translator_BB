@@ -1,5 +1,5 @@
 @echo off
-cd /d "%~dp0"
+cd /d "%~dp0RenPy-Translator_BB"
 
 rem ---- 1) Python launcher (py.exe) with tkinter ----
 py -3 -c "import tkinter" >nul 2>nul
