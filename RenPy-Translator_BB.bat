@@ -1,5 +1,6 @@
 @echo off
-cd /d "%~dp0RenPy-Translator_BB"
+set "APP_DIR=%~dp0RenPy-Translator_BB"
+cd /d "%APP_DIR%"
 
 rem ---- 1) Python launcher (py.exe) with tkinter ----
 py -3 -c "import tkinter" >nul 2>nul
@@ -14,14 +15,14 @@ call :find_known
 if defined PYW goto run_known
 
 rem ---- 4) not found: offer to install Python ----
-if exist "%~dp0install_python.ps1" goto have_script
+if exist "%APP_DIR%\install_python.ps1" goto have_script
 echo Python with tkinter was not found and install_python.ps1 is missing.
 echo Install Python from https://www.python.org/downloads/ (tick "Add python.exe to PATH").
 pause
 exit /b 1
 
 :have_script
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0install_python.ps1"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%APP_DIR%\install_python.ps1"
 if errorlevel 2 exit /b 0
 if errorlevel 1 goto install_failed
 call :find_known
