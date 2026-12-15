@@ -104,9 +104,9 @@ Translation can be performed offline or online using one of the following transl
 
 The main workflow is as follows (click on the image to enlarge):
 
-<p align="center">
-  <img src="RenPy-Translator_BB/images/wizard.png" width="650" alt="Wizard"> -> <img src="RenPy-Translator_BB/images/main.png" width="700" alt="Main-Window">
-</p>
+![Wizard](RenPy-Translator_BB/images/wizard.png)
+
+![Main-Window](RenPy-Translator_BB/images/main.png)
 
 0. Launch the program, check Ren'Py SDK versions 7 and 8, choose a translator according to the recommendations, and confirm the download.
 1. Select the game folder in the program window.
