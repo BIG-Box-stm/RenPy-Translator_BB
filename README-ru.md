@@ -12,7 +12,7 @@
 
 **Воспользуйтесь краткой инструкцией:** [![Quick Start](https://img.shields.io/badge/Quick_Start_Guide-ru-orange)](QUICKSTART-ru.md) [![Quick Start](https://img.shields.io/badge/Quick_Start_Guide-en-orange)](QUICKSTART-en.md)
 
-**English README version [![README-en](https://img.shields.io/badge/README-en-orange)](QUICKSTART-en.md)**
+**English README version [![README-en](https://img.shields.io/badge/README-en-orange)](README.md)**
 
 </div>
 
