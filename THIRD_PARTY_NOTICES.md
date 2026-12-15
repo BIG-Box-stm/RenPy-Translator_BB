@@ -1,5 +1,7 @@
 # Third-Party Notices
 
+RenPy-Translator\_BB is an independent community project and is not affiliated with, endorsed by, or officially associated with the Ren'Py project or any at list below.
+
 RenPy-Translator\_BB uses, downloads, installs, or can connect to third-party software and services listed below.
 
 The source code of RenPy-Translator\_BB itself is distributed under the [MIT license](LICENSE) in the repository's file. That license does not replace or change the licenses or terms that apply to third-party components and services.
@@ -121,6 +123,20 @@ Google's attribution and branding requirements apply when using the Cloud Transl
 - **Google Terms of Service:** [https://policies.google.com/terms](https://policies.google.com/terms)
 
 This option uses an unofficial integration with the endpoint used by the Google Translate website. It is **NOT** the Google Cloud Translation API, is not an official Google API or SDK, and is not endorsed or supported by Google. Google does not publish an open-source software license for this private web endpoint. Its availability, behavior, and permitted use may change; use is subject to Google's applicable terms and policies. Do not describe this integration as an official Google product or imply affiliation with Google.
+
+---
+
+## Project Logo Artwork
+
+The RenPy-Translator_BB project logo is an unofficial adaptation based on the original artwork:
+
+- **Original artwork:** Ren'Py Eileen and python.svg
+- **Original artist:** Piroshiki
+- **Source:** [Wikimedia Commons – Ren'Py Eileen and python.svg](https://commons.wikimedia.org/wiki/File:Ren%E2%80%99Py_Eileen_and_python.svg)
+- **Original license:** MIT License (Expat License)
+- **Original copyright notice:** Copyright © Piroshiki
+
+**Modifications:** The original composition, character pose, clothing, background and visual elements were modified for the RenPy-Translator_BB project logo. The original Python illustration was removed and replaced with a book. The logo is an unofficial fan-made adaptation. 
 
 ---
 
