@@ -161,8 +161,14 @@ class DeepLTranslator(SpeakerMixin):
             self.BATCH_CHARS = batch_chars
         self.stats = {
             "requests": 0, "cache_hits": 0, "errors": 0, "rate_limit_hits": 0,
-            "batch_requests": 0, "batched_lines": 0,
+            "batch_requests": 0, "batched_lines": 0, "unfit": 0,
         }
+        # Строки, которые DeepL вернул с повреждённым тегом/подстановкой. DeepL
+        # детерминирован: тот же запрос даёт тот же результат, поэтому повтор
+        # только тратит платные символы. Такие строки в этом запуске больше не
+        # отправляются (в кэш не попадают — при следующем запуске будут снова
+        # предложены, например после смены переводчика или разделителя).
+        self._unfit = set()
         self._stopped = False
         self._success_streak = 0
         self._fatal_error = None  # DeepLError, после которой дальше не пытаемся
@@ -195,8 +201,8 @@ class DeepLTranslator(SpeakerMixin):
         # при следующем запуске она будет переведена заново.
         if text in self.cache:
             self.stats["cache_hits"] += 1
-            return self.cache[text]
-        if self._stopped or self._fatal_error:
+            return self._healed(text)
+        if self._stopped or self._fatal_error or text in self._unfit:
             return None
         self._translate_batch_once([text])
         return self.cache.get(text)
@@ -204,7 +210,7 @@ class DeepLTranslator(SpeakerMixin):
     def warm_batch(self, texts):
         """Пачки собираются из строк одного говорящего; имя уходит в context
         (без расхода символов), а при отказе DeepL — в начало каждой строки."""
-        pending = [t for t in dict.fromkeys(texts) if t not in self.cache]
+        pending = [t for t in dict.fromkeys(texts) if t not in self.cache and t not in self._unfit]
         for speaker, keys in self._group_by_speaker(pending):
             idx = 0
             while idx < len(keys):
@@ -254,27 +260,14 @@ class DeepLTranslator(SpeakerMixin):
                     k for k, translated in zip(batch, parts)
                     if not core.tokens_preserved(self._split_key(k)[1], translated)
                 ]
-                if bad:
-                    # DeepL ответил тем же количеством строк, но потерял или
-                    # повредил защищённый маркер (тег/подстановку) как минимум
-                    # в одной из них. Не кэшируем НИЧЕГО из этой пачки —
-                    # закэшированная порча будет "залипать" навсегда, переживая
-                    # даже полную переустановку перевода. Хорошие строки из
-                    # этой же пачки получат новый шанс по одной в process_lines()
-                    # (там перевод берётся через __call__, который сам делает
-                    # запрос заново, если строки нет в кэше).
-                    self.log(
-                        tr("DeepL повредил защищённый маркер (тег/подстановку) "
-                        "как минимум в одной строке из {0} — эта пачка не "
-                        "кэшируется, строки будут переведены по одной "
-                        "позже.").format(len(batch))
-                    )
-                    if attempt < self.retries:
-                        wait = min(1.0 * attempt, 5.0)
-                        time.sleep(wait)
-                        continue
-                    return
-                for k, translated in zip(batch, parts):
+                # Строки с целыми маркерами кэшируются сразу (проверка у каждой
+                # своя, и именно она решает, годится ли перевод). Повреждённые
+                # НЕ кэшируются (порча «залипала» бы навсегда, переживая даже
+                # полную переустановку перевода) и НЕ повторяются: повтор у
+                # DeepL даёт тот же результат, а символы платные.
+                bad_set = set(bad)
+                good = [(k, tr_) for k, tr_ in zip(batch, parts) if k not in bad_set]
+                for k, translated in good:
                     self.cache[k] = translated
                 self.stats["requests"] += 1
                 if len(batch) > 1:
@@ -282,8 +275,19 @@ class DeepLTranslator(SpeakerMixin):
                     self.stats["batched_lines"] += len(batch)
                 self._note_success()
                 self._net_fail = 0
-                for _ in batch:
+                for _ in good:
                     self.on_progress()
+                if bad:
+                    self._unfit.update(bad)
+                    self.stats["unfit"] += len(bad)
+                    self.log(
+                        tr("DeepL повредил защищённый маркер (тег/подстановку) в строках: "
+                        "{0} из {1}. Повтор запроса дал бы тот же результат, поэтому они "
+                        "пропущены (остальные строки пачки сохранены в кэш) — такие "
+                        "строки можно перевести другим переводчиком.").format(len(bad), len(batch))
+                    )
+                    for _ in bad:
+                        self.on_progress()      # строка обработана (пусть и неудачно) — для полосы прогресса
                 sleep_for = self.delay + random.uniform(0, 0.15)
                 if sleep_for:
                     time.sleep(sleep_for)

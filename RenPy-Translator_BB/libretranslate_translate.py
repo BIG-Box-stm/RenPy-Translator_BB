@@ -183,7 +183,7 @@ class LibreTranslator(SpeakerMixin):
         # исходный текст/ключ «Имя: текст», см. комментарий в DeepLTranslator).
         if text in self.cache:
             self.stats["cache_hits"] += 1
-            return self.cache[text]
+            return self._healed(text)
         if self._stopped or self._fatal_error:
             return None
         self._translate_with_split([text])

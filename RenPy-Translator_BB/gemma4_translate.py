@@ -27,11 +27,11 @@ from concurrent.futures import ThreadPoolExecutor
 import core
 
 DEFAULT_URL = "http://127.0.0.1:8080"
-DEFAULT_NGL = 99
+DEFAULT_NGL = "auto"
 DEFAULT_NP = 1
 DEFAULT_CTX = 2048
 DEFAULT_N_PREDICT = 256
-DEFAULT_MTP = 0      # предлагаемых токенов MTP (0 — без MTP)
+DEFAULT_MTP = 1      # предлагаемых токенов MTP (0 — без MTP)
 
 EXTRA_SERVER_ARGS = ["--jinja", "--reasoning", "off"]
 
@@ -45,21 +45,59 @@ _RE_NAME_PREFIX = re.compile(
 )
 
 
+# Имя в начале ответа БЕЗ требования заглавной буквы: переводчик может вернуть
+# метку говорящего переведённой и со строчной буквы («ваше имя: Не могу
+# поверить!»), и тогда строгое правило _RE_NAME_PREFIX её не видит.
+# Строгий вариант остаётся для «Редактора переводов» (там он только подсказывает).
+_RE_ANY_PREFIX = re.compile(
+    r'^\s*(?P<n>[^\s:：{\[\]]+(?:\s+[^\s:：{\[\]]+){0,3}\s*(?:\([^()]{0,20}\))?)\s*'
+    + _COLON + r'\s+'
+)
+
+
+def _first_letter_index(text):
+    """Индекс первой буквы текста, пропуская теги, маркеры и знаки препинания."""
+    i, n = 0, len(text)
+    while i < n:
+        m = core._RE_TOKEN.match(text, i) or core._RE_PROTECT.match(text, i)
+        if m and m.end() > i:
+            i = m.end()
+            continue
+        if text[i].isalpha():
+            return i
+        i += 1
+    return -1
+
+
+def restore_initial_case(source, translated):
+    """После срезания метки переводчик часто оставляет первое слово со строчной
+    буквы («ваше имя: не могу поверить»): после двоеточия он «продолжает»
+    предложение. Если оригинал начинался с заглавной, а перевод — со
+    строчной, поднимает первую букву."""
+    si, ti = _first_letter_index(source), _first_letter_index(translated)
+    if si < 0 or ti < 0:
+        return translated
+    if source[si].isupper() and translated[ti].islower():
+        return translated[:ti] + translated[ti].upper() + translated[ti + 1:]
+    return translated
+
+
 def split_speaker(result, speaker, source_text, known=None):
     """Если модель вернула перевод вместе с именем говорящего ("Aelira:
     Привет" / "Аэлира: Привет"), убирает имя — строку не бракуем, а
-    чиним. Возвращает (текст, найденный_префикс_или_None).
+    чиним. Возвращает (текст, найденный_префикс_или_None). После срезания
+    восстанавливается заглавная первая буква (restore_initial_case).
 
     Порядок:
     1. отправленное имя ("Aelira", "Player (male)", без скобки) и уже
        ИЗВЕСТНЫЕ переводы имени `known` (из файла имён персонажей и те,
        что программа уже встречала в ответах) — срезаются всегда, даже
        если в самой реплике есть двоеточие ("Hello: ...");
-    2. незнакомое имя: любое имя (до 4 слов, первое с заглавной буквы,
-       возможно со скобкой) и двоеточие в начале — срезается, если в
-       исходной реплике двоеточий нет вообще, либо в ответе их стало БОЛЬШЕ,
-       чем в исходной реплике (появилось лишнее "Имя:"). Иначе легко
-       срезать кусок настоящего текста ("Иди сюда: пожалуйста")."""
+    2. незнакомое имя: любое имя (до 4 слов, с любой буквы — переводчик может
+       вернуть метку со строчной, возможно со скобкой) и двоеточие в начале —
+       срезается, если в исходной реплике двоеточий нет вообще, либо в ответе
+       их стало БОЛЬШЕ, чем в исходной реплике (появилось лишнее "Имя:").
+       Иначе легко срезать кусок настоящего текста ("Иди сюда: пожалуйста")."""
     if not speaker:
         return result, None
     base = speaker.split(" (")[0]
@@ -67,13 +105,35 @@ def split_speaker(result, speaker, source_text, known=None):
     for name in names:
         m = re.match(r'^\s*' + re.escape(name) + r'\s*' + _COLON + r'\s*', result, re.IGNORECASE)
         if m and len(result) > m.end():
-            return result[m.end():], name
-    m = _RE_NAME_PREFIX.match(result)
+            return restore_initial_case(source_text, result[m.end():]), name
+    m = _RE_ANY_PREFIX.match(result)
     if m and len(result) > m.end():
         src_colons = len(re.findall(_COLON, source_text))
         if src_colons == 0 or len(re.findall(_COLON, result)) > src_colons:
-            return result[m.end():], m.group("name").strip()
+            return restore_initial_case(source_text, result[m.end():]), m.group("n").strip()
     return result, None
+
+
+# Сколько раз один и тот же неизвестный префикс должен встретиться у одного
+# говорящего, чтобы считаться его переведённым именем («Венди:»). Одиночный
+# срез мог быть ложным (переводчик превратил «Wait, what?» в «Wait: what?»),
+# и запомнить его сразу значило бы потом резать «Wait:» в настоящих репликах.
+LEARN_PREFIX_AFTER = 3
+
+
+def note_prefix(known, counts, speaker, learned, threshold=LEARN_PREFIX_AFTER):
+    """Учитывает срезанный из ответа префикс. known — {говорящий: {имена}},
+    counts — {(говорящий, префикс): сколько раз встретился}. Префикс
+    становится «известным именем» только после threshold срабатываний."""
+    if not speaker or not learned:
+        return
+    base = speaker.split(" (")[0]
+    if learned in (speaker, base) or learned in known.get(speaker, ()):
+        return
+    key = (speaker, learned)
+    counts[key] = counts.get(key, 0) + 1
+    if counts[key] >= threshold:
+        known.setdefault(speaker, set()).add(learned)
 
 
 def strip_speaker(result, speaker, source_text, known=None):
@@ -99,7 +159,6 @@ def raw_translate(base_url, system_prompt, text, max_tokens=DEFAULT_N_PREDICT, t
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": text},
         ],
-        "temperature": 0,
         "max_tokens": max_tokens,
         "stream": False,
     }
@@ -169,6 +228,7 @@ class Gemma4Translator:
         # Пополняется из файла имён персонажей (add_known_prefix) и по ходу
         # работы — когда имя в ответе удалось опознать и срезать.
         self._known = {}
+        self._prefix_counts = {}   # сколько раз встретился каждый неизвестный префикс (см. note_prefix)
 
     def add_known_prefix(self, speaker, translated_name):
         if speaker and translated_name:
@@ -226,8 +286,8 @@ class Gemma4Translator:
                 self.log(tr("Ошибка Gemma 4 (попытка {0}/{1}): {2}.").format(attempt, self.retries, e))
                 continue
             result, learned = split_speaker(result, speaker, text, self._known.get(speaker))
-            if learned:
-                self._known.setdefault(speaker, set()).add(learned)
+            with self._lock:
+                note_prefix(self._known, self._prefix_counts, speaker, learned)
             reason = self._bad_reason(text, result)
             if reason:
                 self.log(
@@ -260,13 +320,24 @@ class Gemma4Translator:
         # Кэш читаем и после остановки: уже переведённое должно попасть в файл.
         if text in self.cache:
             self.stats["cache_hits"] += 1
-            return self.cache[text]
+            return self._healed(text)
         if self._stopped or self._fatal_error:
             return None
         if text in self._failed:
             return None
         self._work(text)
         return self.cache.get(text)
+
+    def _healed(self, request):
+        """Значение из кэша; если в нём остался префикс-метка говорящего
+        (кэш записан до улучшения срезания), срезает его и обновляет кэш."""
+        value = self.cache[request]
+        speaker, text = self._parts.get(request, (None, request))
+        if speaker:
+            fixed, learned = split_speaker(value, speaker, text, self._known.get(speaker))
+            if learned and fixed:
+                self.cache[request] = value = fixed
+        return value
 
     def warm_batch(self, texts):
         pending = [t for t in dict.fromkeys(texts) if t not in self.cache]

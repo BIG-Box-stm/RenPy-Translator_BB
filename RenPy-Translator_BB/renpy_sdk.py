@@ -31,10 +31,13 @@ import sys
 
 _LAUNCHER_NAMES = ["renpy.exe", "renpy.sh", "renpy.py"]
 
-# SDK лежат рядом с программой: <папка программы>\RenPy SDK\renpy-8.5.3-sdk
-# (и renpy-7.8.7-sdk и т.д.). Какой из них взять, программа решает сама по
-# версии игры (см. detect_game_version() / pick_sdk()).
+# SDK лежат в папке tools рядом с программой: <папка программы>\tools\RenPy SDK\
+# renpy-8.5.3-sdk (и renpy-7.8.7-sdk и т.д.). Какой из них взять, программа решает
+# сама по версии игры (см. detect_game_version() / pick_sdk()). Прежнее место —
+# <папка программы>\RenPy SDK — по-прежнему читается (см. installed_sdks()), но
+# новые SDK устанавливаются в tools\RenPy SDK.
 SDK_BASE_FOLDER_NAME = "RenPy SDK"
+SDK_BASE_RELATIVE = os.path.join("tools", SDK_BASE_FOLDER_NAME)
 _RE_SDK_DIR = re.compile(r'^renpy-(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?-sdk$', re.IGNORECASE)
 _RE_VERSION_TUPLE = re.compile(r'\(\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*(\d+))?')
 _RE_VERSION_TUPLE_PY = re.compile(r'version_tuple\s*=\s*\(\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*(\d+))?')
@@ -52,8 +55,23 @@ class RenpySdkError(Exception):
 
 
 def sdk_base_dir(program_dir):
-    """Папка, где программа ищет установленные SDK."""
+    """Папка, куда программа устанавливает SDK и где ищет их в первую очередь."""
+    return os.path.join(program_dir, "tools", SDK_BASE_FOLDER_NAME)
+
+
+def legacy_sdk_base_dir(program_dir):
+    """Прежнее расположение SDK (рядом с программой) — только для чтения."""
     return os.path.join(program_dir, SDK_BASE_FOLDER_NAME)
+
+
+def installed_sdks(program_dir):
+    """Установленные SDK из tools\\RenPy SDK и из прежней папки RenPy SDK (версия, которая
+    есть в новой папке, берётся оттуда), по возрастанию версии."""
+    found = {}
+    for base in (legacy_sdk_base_dir(program_dir), sdk_base_dir(program_dir)):
+        for item in list_installed_sdks(base):
+            found[item["version"]] = item
+    return sorted(found.values(), key=lambda item: item["version"])
 
 
 def _has_launcher(sdk_dir):
@@ -169,14 +187,21 @@ def find_launcher(sdk_dir):
     )
 
 
-def generate_translations(project_dir, sdk_dir, renpy_lang_name, log=None, timeout=None):
+def generate_translations(project_dir, sdk_dir, renpy_lang_name, log=None, timeout=None,
+                          extra_path=None):
     """Запускает 'renpy <project_dir> translate <renpy_lang_name>' —
     официальную команду Ren'Py SDK, которая создаёт (или дополняет
     новыми строками) game/tl/<язык>/*.rpy, точно так же, как пункт меню
     разработчика в самой игре 'Generate Translations'. project_dir —
-    папка проекта, СОДЕРЖАЩАЯ папку game (не сама game)."""
+    папка проекта, СОДЕРЖАЩАЯ папку game (не сама game). extra_path — папка, которая
+    добавляется В НАЧАЛО PATH только процесса SDK и его потомков; системный PATH
+    при этом не меняется. Обычно это встроенный tools\\wmic-compat."""
     log = log or (lambda msg: None)
     launcher = find_launcher(sdk_dir)
+    env = None
+    if extra_path:
+        env = os.environ.copy()
+        env["PATH"] = extra_path + os.pathsep + env.get("PATH", "")
 
     if launcher.lower().endswith(".py"):
         cmd = [sys.executable, launcher, project_dir, "translate", renpy_lang_name]
@@ -186,7 +211,7 @@ def generate_translations(project_dir, sdk_dir, renpy_lang_name, log=None, timeo
     log(tr("Запускаю Ren'Py SDK: {0}").format(" ".join(cmd)))
     proc = subprocess.Popen(
         cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        text=True, encoding="utf-8", errors="replace",
+        text=True, encoding="utf-8", errors="replace", env=env,
     )
     output_lines = []
     for line in proc.stdout:

@@ -28,11 +28,11 @@ import urllib.request
 import core  # переиспользуем текущий формат маркеров защиты (core.set_marker())
 
 DEFAULT_URL = "http://127.0.0.1:8080"
-DEFAULT_NGL = 99
+DEFAULT_NGL = "auto"
 DEFAULT_NP = 2
 DEFAULT_CTX = 2048
 DEFAULT_N_PREDICT = 256
-DEFAULT_MTP = 0      # предлагаемых токенов MTP (0 — без MTP)
+DEFAULT_MTP = 2      # предлагаемых токенов MTP (0 — без MTP)
 
 # Тексты промптов лежат в папке prompts/ (см. prompts.py) — встроенных
 # вариантов в программе нет: GemmaTranslator получает рабочий текст снаружи
@@ -117,7 +117,6 @@ def raw_translate(base_url, previous_source, previous_translation, current_sourc
             previous_source, previous_translation, current_source, rules_name, system_prompt,
             previous_name, speaker_format,
         ),
-        "temperature": 0,
         "max_tokens": max_tokens,
     }
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")

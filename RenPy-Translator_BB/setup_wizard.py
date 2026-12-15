@@ -32,28 +32,29 @@ import setup_core as sc
 # Описания переводчиков: (ключ, название, требование к видеопамяти, время на
 # 120 тестовых строк в секундах, описание). Замеры сделаны на RTX 3070.
 OPTIONS = [
-    ("libretranslate", mark("LibreTranslate (офлайн)"),
+    ("libretranslate", mark("LibreTranslate (оффлайн)"),
      mark("Видеокарта не нужна: работает на процессоре (подходит и при видеопамяти меньше 4 ГБ)."), 19,
      mark("Быстрый, но качество заметно ниже. Часто переводит грубо и дословно, допускает "
           "неестественные формулировки, смысловые ошибки и проблемы с форматированием — "
           "классический «машинный перевод». Почти все фразы переводит от мужского лица, даже "
           "для женских персонажей.")),
-    ("translategemma", mark("TranslateGemma 4 Sub E4B Q4 (офлайн)"),
+    ("translategemma", mark("TranslateGemma 4 Sub E4B Q4 (оффлайн)"),
      mark("Нужно около 6 ГБ видеопамяти."), 59,
      mark("Приемлемое качество при высокой скорости. В основном сохраняет смысл и стиль оригинала, "
           "справляется с художественными описаниями и формулирует фразы лучше LibreTranslate. "
           "Иногда встречаются буквальные, не вполне естественные обороты; бывает, что путает "
           "пол говорящего.")),
-    ("gemma4_q4", mark("Gemma 4 12B Q4 QAT (офлайн)"),
+    ("gemma4_q4", mark("Gemma 4 12B Q4 QAT (оффлайн)"),
      mark("Нужно около 8 ГБ видеопамяти."), 113,
      mark("Уже хорошее качество: связные и в целом естественные переводы. Передаёт основную мысль, "
           "эмоциональные оттенки, интонацию и тон говорящего, справляется с игрой слов. Изредка "
           "встречаются кальки, неудачные словосочетания и грамматически несовершенные "
           "конструкции. Текст ближе к литературному, чем к машинному переводу.")),
-    ("gemma4_q6", mark("Gemma 4 12B Q6 (офлайн)"),
-     mark("Нужно около 12 ГБ видеопамяти."), 1850,
-     mark("То же, что Gemma 4 12B Q4 QAT, но лучше передаёт эмоции, игру слов и шутки оригинала, "
-          "лучше строит предложения, кальки практически отсутствуют.")),
+    ("gemma4_q6", mark("Gemma 4 26B A4B Q4 (оффлайн)"),
+     mark("Нужно около 12 ГБ видеопамяти."), 1020,
+     mark("То же, что Gemma 4 12B Q4 QAT. Более крупная модель — лучше передаёт эмоции, игру слов и "
+          "шутки оригинала, лучше и «человечнее» строит предложения, кальки отсутствуют. Полное "
+          "следование инструкциям.")),
 ]
 
 SDK_NOTE = mark(
@@ -111,7 +112,7 @@ class SetupWizard(tk.Toplevel):
         self.installed_var = tk.StringVar()
         # Ren'Py SDK: галочка и версия для каждой мажорной версии.
         self.sdk_base = renpy_sdk.sdk_base_dir(script_dir)
-        self.sdk_checks = {m: tk.BooleanVar(value=(m != 6)) for m in sc.SDK_MAJORS}
+        self.sdk_checks = {m: tk.BooleanVar(value=False) for m in sc.SDK_MAJORS}
         self.sdk_versions = {m: tk.StringVar() for m in sc.SDK_MAJORS}
         self.sdk_combos = {}
         self.sdk_frames = {}
@@ -145,6 +146,8 @@ class SetupWizard(tk.Toplevel):
         self.cancel_btn = ttk.Button(btns, text=tr("Отмена"), command=self._cancel_install, state="disabled")
         self.cancel_btn.pack(side="left", padx=(8, 0))
         ttk.Button(btns, text=tr("Закрыть"), command=self._on_close).pack(side="right")
+        ttk.Button(btns, text=tr("Сохранить журнал в файл..."), command=self._save_log).pack(
+            side="right", padx=(0, 8))
         ttk.Label(bottom, textvariable=self.status_var).pack(fill="x")
         self.progress = ttk.Progressbar(bottom, mode="determinate", maximum=100)
         self.progress.pack(fill="x", pady=(2, 4))
@@ -267,6 +270,29 @@ class SetupWizard(tk.Toplevel):
         self.variant_combo.pack(side="left", padx=(8, 0))
         self.variant_hint = ttk.Label(row, text="")
         self.variant_hint.pack(side="left", padx=(8, 0))
+
+    def _save_log(self):
+        """Сохраняет журнал мастера в папку logs рядом с программой."""
+        content = self.log_text.get("1.0", "end-1c")
+        if not content.strip():
+            messagebox.showinfo(tr("Журнал пуст"), tr("Пока нечего сохранять."), parent=self)
+            return
+        logs_dir = os.path.join(self.script_dir, "logs")
+        try:
+            os.makedirs(logs_dir, exist_ok=True)
+        except Exception as e:
+            messagebox.showerror(tr("Ошибка"), tr("Не удалось создать папку logs: {0}").format(e),
+                                 parent=self)
+            return
+        path = os.path.join(logs_dir, "{0}_wizard.txt".format(time.strftime("%Y-%m-%d_%H-%M-%S")))
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(content)
+        except Exception as e:
+            messagebox.showerror(tr("Ошибка"), tr("Не удалось сохранить журнал: {0}").format(e),
+                                 parent=self)
+            return
+        messagebox.showinfo(tr("Готово"), tr("Журнал сохранён:\n{0}").format(path), parent=self)
 
     def _on_wheel(self, event):
         self.canvas.yview_scroll(int(-event.delta / 120), "units")
@@ -513,7 +539,7 @@ class SetupWizard(tk.Toplevel):
             data = sc.FALLBACK_SDK
         self.sdk_data = data
         try:
-            self.sdk_installed = sc.installed_sdk_versions(self.sdk_base)
+            self.sdk_installed = sc.installed_sdk_versions(self.sdk_base, [renpy_sdk.legacy_sdk_base_dir(self.script_dir)])
         except Exception:
             self.sdk_installed = set()
         for major in sc.SDK_MAJORS:
@@ -548,7 +574,7 @@ class SetupWizard(tk.Toplevel):
         """[(мажорная версия, версия SDK)] для отмеченных строк, у которых
         версия ещё не установлена."""
         try:
-            installed = sc.installed_sdk_versions(self.sdk_base)
+            installed = sc.installed_sdk_versions(self.sdk_base, [renpy_sdk.legacy_sdk_base_dir(self.script_dir)])
         except Exception:
             installed = set()
         result = []
@@ -566,6 +592,7 @@ class SetupWizard(tk.Toplevel):
     def _start_install(self):
         if self.busy:
             return
+        self._partial_updates = None
         keys = [k for k, v in self.opt_vars.items() if v.get()]
         need_llama = any(sc.MODELS.get(k) for k in keys)
         want_version = self.pick_version_var.get()
@@ -682,6 +709,37 @@ class SetupWizard(tk.Toplevel):
     def _exec_worker(self, plan):
         sel = plan["sel"]
         updates = {"mtp_choices": {}, "defaults": {}}
+        done_models = []          # файлы моделей, скачанные ДО конца или до отмены
+        state = {"libre": False}
+
+        def collect():
+            """Заполняет updates тем, что реально завершено к этому моменту — чтобы при
+            отмене или ошибке посреди установки главное окно всё равно получило пути
+            уже установленных llama.cpp / моделей (иначе их пришлось бы вписывать вручную)."""
+            installed = []
+            for key in sel["keys"]:
+                spec = sc.MODELS.get(key)
+                if not spec:
+                    if key == "libretranslate" and state["libre"]:
+                        installed.append(key)
+                    continue
+                files = {i["kind"]: i["dest"] for i in done_models if i["key"] == key}
+                if "model" not in files:
+                    continue
+                installed.append(key)
+                updates["tg_model" if spec["role"] == "tg" else "g4_model"] = files["model"]
+                if "mtp" in files:
+                    updates["mtp_choices"][files["model"]] = os.path.basename(files["mtp"])
+                # Параметры запуска llama.cpp намеренно не подставляем в
+                # главное окно. После установки поля остаются пустыми:
+                # пользователь может настроить их вручную, а при запуске
+                # пустые поля используют штатные значения приложения.
+            for key in ("gemma4_q6", "gemma4_q4", "translategemma", "libretranslate"):
+                if key in installed:
+                    updates["engine"] = {"libretranslate": "libretranslate", "translategemma": "gemma"}.get(key, "gemma4")
+                    updates["recommended_key"] = key
+                    break
+
         try:
             for item in plan.get("sdk", []):
                 self.q.put(("label", "Ren'Py SDK " + item["version"]))
@@ -693,8 +751,10 @@ class SetupWizard(tk.Toplevel):
             if plan["libre"]:
                 self.q.put(("label", tr("LibreTranslate")))
                 self._set_status(tr("Устанавливаю LibreTranslate (pip)..."))
-                sc.install_libretranslate(log=self._log, cancel=self.cancel)
-                self._log(tr("LibreTranslate установлен."))
+                exe = sc.install_libretranslate(log=self._log, cancel=self.cancel,
+                                                status=self._set_status)
+                self._log(tr("LibreTranslate установлен в {0}.").format(os.path.dirname(exe)))
+                state["libre"] = True
             if plan["llama"]:
                 self.q.put(("label", "llama.cpp"))
                 self._set_status(tr("Устанавливаю llama.cpp..."))
@@ -702,39 +762,43 @@ class SetupWizard(tk.Toplevel):
                 sc.install_llama(sel["folder"], p["tag"], p["arch"], p["variant"], p["assets"],
                                  log=self._log, progress=self._progress, cancel=self.cancel)
                 self._log(tr("llama.cpp {0} установлена в {1}.").format(p["tag"], sel["folder"]))
+                updates["llama_folder"] = sel["folder"]
             if plan["models"]:
                 updates["llama_folder"] = sel["folder"]
-            done_models = []
             for item in plan["models"]:
                 self.q.put(("label", item["label"]))
                 self._log(tr("Скачиваю {0}...").format(item["label"]))
                 sc.download_file(item["url"], item["dest"], item["size"], item["sha256"],
-                                 self._progress, self.cancel, label=item["label"])
+                                 self._progress, self.cancel, label=item["label"],
+                                 store=os.path.join(sel["folder"], sc.MODELS_DIRNAME,
+                                                    sc.STAMPS_FILENAME))
                 self._log(tr("Готово: {0}").format(item["dest"]))
                 done_models.append(item)
-            for key in sel["keys"]:
-                spec = sc.MODELS.get(key)
-                if not spec:
-                    continue
-                files = {i["kind"]: i["dest"] for i in done_models if i["key"] == key}
-                if "model" not in files:
-                    continue
-                updates["tg_model" if spec["role"] == "tg" else "g4_model"] = files["model"]
-                if "mtp" in files:
-                    updates["mtp_choices"][files["model"]] = os.path.basename(files["mtp"])
-                group = "tg" if spec["role"] == "tg" else "g4"
-                updates["defaults"][group] = sc.DEFAULT_LAUNCH[key]
-            installed = [k for k in sel["keys"]]
-            for key in ("gemma4_q6", "gemma4_q4", "translategemma", "libretranslate"):
-                if key in installed:
-                    updates["engine"] = {"libretranslate": "libretranslate", "translategemma": "gemma"}.get(key, "gemma4")
-                    updates["recommended_key"] = key
-                    break
+            collect()
             self.q.put(("done", "ok", updates))
         except sc.Cancelled:
+            collect()
+            self._partial_updates = updates
             self.q.put(("done", "cancelled", updates))
         except Exception as e:
+            collect()
+            self._partial_updates = updates
             self.q.put(("done", "error", str(e) if isinstance(e, sc.SetupError) else traceback.format_exc()))
+
+    def _apply_partial(self):
+        """Отмена/ошибка посреди установки: то, что успело установиться, всё равно
+        передаётся в главное окно (пути, значения запуска, выбранный переводчик)."""
+        updates = getattr(self, "_partial_updates", None)
+        self._partial_updates = None
+        if not updates:
+            return
+        if not any(updates.get(k) for k in ("llama_folder", "tg_model", "g4_model",
+                                            "sdk_installed", "engine")):
+            return
+        try:
+            self.on_apply(updates)
+        except Exception as e:
+            self._log(tr("Не удалось передать пути в главное окно: {0}").format(e))
 
     def _finish(self, status, payload):
         self._set_busy(False)
@@ -742,7 +806,7 @@ class SetupWizard(tk.Toplevel):
         self._last_progress_label = ""
         self._update_installed()
         try:
-            self.sdk_installed = sc.installed_sdk_versions(self.sdk_base)
+            self.sdk_installed = sc.installed_sdk_versions(self.sdk_base, [renpy_sdk.legacy_sdk_base_dir(self.script_dir)])
             for major in sc.SDK_MAJORS:
                 versions = (self.sdk_data or {}).get(major, [])
                 cur = self.sdk_versions[major].get().strip().split(" ")[0]
@@ -764,10 +828,12 @@ class SetupWizard(tk.Toplevel):
                    "нажмите в главном окне «Запустить …», дождитесь готовности сервера и проверьте "
                    "переводчик кнопкой «Проверить переводчик»."), parent=self)
         elif status == "cancelled":
+            self._apply_partial()
             self.status_var.set(tr("Установка отменена."))
             self._log(tr("Установка отменена. Уже скачанные части сохранены — при повторном запуске "
                          "загрузка продолжится."))
         else:
+            self._apply_partial()
             self.status_var.set(tr("Ошибка установки."))
             self._log(tr("ОШИБКА: {0}").format(payload))
             messagebox.showerror(tr("Мастер установки"), str(payload)[:1500], parent=self)

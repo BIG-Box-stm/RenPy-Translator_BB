@@ -303,7 +303,7 @@ class CachedTranslator(SpeakerMixin):
         # исходный текст/ключ «Имя: текст», см. комментарий в DeepLTranslator).
         if text in self.cache:
             self.stats["cache_hits"] += 1
-            return self.cache[text]
+            return self._healed(text)
         if self._stopped or text in self.unfit or self._fatal_error is not None:
             return None
         return self._translate_single(text)

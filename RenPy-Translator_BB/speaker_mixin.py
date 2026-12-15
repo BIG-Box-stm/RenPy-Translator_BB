@@ -16,13 +16,14 @@
   add_known_prefix(...)   — уже известные переводы имён (из файла имён).
 """
 
-from gemma4_translate import split_speaker
+from gemma4_translate import note_prefix, split_speaker
 
 
 class SpeakerMixin:
     def _init_speakers(self):
         self._parts = {}
         self._known = {}
+        self._prefix_counts = {}   # сколько раз встретился каждый неизвестный префикс
 
     def add_known_prefix(self, speaker, translated_name):
         if speaker and translated_name:
@@ -42,9 +43,19 @@ class SpeakerMixin:
 
     def _strip_name(self, speaker, source_text, result):
         out, learned = split_speaker(result, speaker, source_text, self._known.get(speaker))
-        if learned:
-            self._known.setdefault(speaker, set()).add(learned)
+        note_prefix(self._known, self._prefix_counts, speaker, learned)
         return out
+
+    def _healed(self, key):
+        """Значение из кэша; если в нём остался префикс-метка говорящего (кэш
+        записан до улучшения срезания), срезает его и обновляет кэш."""
+        value = self.cache[key]
+        speaker, text = self._split_key(key)
+        if speaker:
+            fixed, learned = split_speaker(value, speaker, text, self._known.get(speaker))
+            if learned and fixed:
+                self.cache[key] = value = fixed
+        return value
 
     def _group_by_speaker(self, keys):
         """[(имя | None, [ключи])] — ключи одного говорящего вместе, в порядке

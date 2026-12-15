@@ -23,7 +23,58 @@ EXE_NAME = "llama-server.exe"
 # основной моделью; имена у разных авторов и версий разные, поэтому программа
 # сама ищет подходящий файл (см. find_mtp_candidates / choose_mtp). Допустимое
 # число предлагаемых токенов: 0 (выключено) или 1..MTP_MAX_TOKENS.
-MTP_MAX_TOKENS = 4
+MTP_MAX_TOKENS = 6
+
+# «Тип перевода»: параметры выборки llama-server (--top-k, --top-p, --temp).
+# Задаются ПРИ ЗАПУСКЕ сервера, поэтому после смены типа сервер нужно перезапустить.
+# Клиенты (translate_gemma / gemma4_translate) температуру в запросе НЕ задают —
+# иначе она перекрыла бы значение, с которым запущен сервер.
+TRANSLATION_MODES = ("precise", "balanced", "free")
+DEFAULT_MODE = "balanced"
+MODE_LABELS = {          # русские названия — ключи перевода (tr)
+    "precise": "Точный",
+    "balanced": "Баланс",
+    "free": "Свободный",
+}
+# (top_k, top_p, temperature)
+SAMPLING_PRESETS = {
+    "gemma4": {
+        "precise": (35, 0.9, 0.0),
+        "balanced": (40, 0.9, 0.5),
+        "free": (50, 0.95, 0.8),
+    },
+    "gemma": {               # Translate Gemma
+        "precise": (35, 0.9, 0.0),
+        "balanced": (35, 0.9, 0.2),
+        "free": (35, 0.9, 0.35),
+    },
+}
+
+
+def sampling_args(engine_key, mode):
+    """Аргументы llama-server для выбранного типа перевода:
+    ["--top-k", "35", "--top-p", "0.8", "--temp", "0.4"] (температура — последней)."""
+    presets = SAMPLING_PRESETS.get(engine_key) or SAMPLING_PRESETS["gemma4"]
+    top_k, top_p, temp = presets.get(mode) or presets[DEFAULT_MODE]
+    return ["--top-k", str(top_k), "--top-p", str(top_p), "--temp", str(temp)]
+
+
+def stop_process(proc, timeout=10):
+    """Останавливает запущенный нами llama-server (для перезапуска с другим типом
+    перевода). Возвращает True, если процесса уже нет."""
+    if proc is None or proc.poll() is not None:
+        return True
+    try:
+        proc.terminate()
+        proc.wait(timeout=timeout)
+    except Exception:
+        try:
+            proc.kill()
+            proc.wait(timeout=timeout)
+        except Exception:
+            pass
+    return proc.poll() is not None
+
 
 class GemmaLauncherError(Exception):
     pass
@@ -101,28 +152,33 @@ def choose_mtp(model_path, saved_name=None):
 def build_command(exe_path, model_path, ngl, np, ctx, n_predict, base_url, extra_args=None,
                   mtp_tokens=0, mtp_path=None):
     """Команда запуска llama-server. "-fa on" (flash attention) добавляется
-    всегда — и для Translate Gemma, и для Gemma 4. Если mtp_tokens > 0,
-    добавляются параметры модуля MTP: "--tensor-split 1" (только в этом
-    режиме), затем загрузка MTP после основной модели: "--model-draft <файл>
+    всегда — и для Translate Gemma, и для Gemma 4. ``ngl`` берётся из поля
+    интерфейса: пустое поле даёт ``auto``, введённое число сохраняет ручную
+    настройку. Если mtp_tokens > 0, загрузка MTP после модели: "--model-draft <файл>
     --spec-type draft-mtp --spec-draft-n-max <число> -ngld 99"."""
     host, port = _host_port_from_url(base_url)
     cmd = [
         exe_path,
         "-m", model_path,
-        "-ngl", str(ngl),
-        "-np", str(np),
         "-c", str(ctx),
         "-n", str(n_predict),
+        "-np", str(np),
+        "-ngl", str(ngl),
+        "-b", "2048",
+        "-ub", "512",
         "-fa", "on",
+        "--fit", "on",
+        "--fit-target", "256",
+        "--jinja",
+        "--reasoning", "off",
         *(extra_args or []),
     ]
     if mtp_tokens and mtp_tokens > 0:
         cmd += [
-            "--tensor-split", "1",
             "--model-draft", mtp_path,
             "--spec-type", "draft-mtp",
             "--spec-draft-n-max", str(mtp_tokens),
-            "-ngld", "99",
+            "-ngld", "auto",
         ]
     cmd += ["--host", host, "--port", str(port)]
     return cmd
@@ -132,8 +188,8 @@ def launch(llama_folder, model_path, ngl, np, ctx, n_predict, base_url, log=None
            extra_args=None, mtp_tokens=0, mtp_path=None):
     """Находит llama-server.exe в llama_folder и запускает его в новом
     окне консоли с указанными параметрами. Не ждёт завершения — сервер
-    работает, пока окно открыто. Возвращает использованную команду
-    (список аргументов)."""
+    работает, пока окно открыто. Возвращает (команда, процесс): процесс нужен,
+    чтобы при смене «Типа перевода» перезапустить сервер."""
     log = log or (lambda msg: None)
     if not model_path or not os.path.isfile(model_path):
         raise GemmaLauncherError(
@@ -152,5 +208,5 @@ def launch(llama_folder, model_path, ngl, np, ctx, n_predict, base_url, log=None
         " ".join('"{0}"'.format(c) if " " in c else c for c in cmd)
     ))
     creationflags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
-    subprocess.Popen(cmd, cwd=llama_folder, creationflags=creationflags)
-    return cmd
+    proc = subprocess.Popen(cmd, cwd=llama_folder, creationflags=creationflags)
+    return cmd, proc

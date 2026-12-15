@@ -78,6 +78,30 @@ class LibreTranslateLauncherError(Exception):
     pass
 
 
+def _probe_executable(exe_path, timeout=15):
+    """Проверяет, что launcher LibreTranslate действительно может стартовать.
+
+    После обновления/переноса Python в системе нередко остаётся
+    ``Scripts\\libretranslate.exe``, но интерпретатор, на который он был
+    собран, уже удалён. Сам файл при этом существует, однако мгновенно
+    завершается с кодом 1. ``--help`` разбирается до запуска сервера и не
+    загружает модели; его можно безопасно использовать как быструю проверку.
+    """
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        completed = subprocess.run(
+            [exe_path, "--help"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, encoding="utf-8", errors="replace", timeout=timeout,
+            creationflags=flags,
+        )
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, str(e)
+    if completed.returncode == 0:
+        return True, ""
+    detail = (completed.stdout or "").strip().replace("\r", " ").replace("\n", " ")
+    return False, detail[:300] or "exit code {0}".format(completed.returncode)
+
+
 def _local_app_data():
     path = os.environ.get("LocalAppData") or os.environ.get("LOCALAPPDATA")
     if not path:
@@ -119,10 +143,14 @@ def find_libretranslate_exe(python_root=None):
     32-битной при равной версии. Возвращает полный путь к exe.
     Бросает LibreTranslateLauncherError с понятным текстом, если ничего
     не нашлось."""
+    rejected = []
     if python_root is None:
         own = _exe_of_current_python()
         if own:
-            return own
+            ok, reason = _probe_executable(own)
+            if ok:
+                return own
+            rejected.append((own, reason))
 
     root = python_root or os.path.join(_local_app_data(), "Python")
     if not os.path.isdir(root):
@@ -141,9 +169,21 @@ def find_libretranslate_exe(python_root=None):
         exe = os.path.join(root, name, "Scripts", "libretranslate.exe")
         if os.path.isfile(exe):
             major, minor, bits = int(m.group(1)), int(m.group(2)), int(m.group(3))
-            candidates.append(((major, minor, bits), exe))
+            ok, reason = _probe_executable(exe)
+            if ok:
+                candidates.append(((major, minor, bits), exe))
+            else:
+                rejected.append((exe, reason))
 
     if not candidates:
+        if rejected:
+            paths = "\n".join("  {0}: {1}".format(path, reason) for path, reason in rejected)
+            raise LibreTranslateLauncherError(
+                tr("Найдены файлы LibreTranslate, но ни один не запускается. Обычно это "
+                   "остаётся после обновления Python. Откройте «Мастер установки», снова "
+                   "выберите LibreTranslate и установите его для текущего Python.\n\n"
+                   "Проверенные файлы:\n{0}").format(paths)
+            )
         raise LibreTranslateLauncherError(
             tr("В папке {0} не нашлось ни одной версии Python с "
             "установленным LibreTranslate (файл Scripts\\libretranslate.exe). "

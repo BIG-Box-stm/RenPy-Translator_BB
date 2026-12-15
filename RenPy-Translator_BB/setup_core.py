@@ -168,6 +168,23 @@ def _to_float(text):
         return None
 
 
+_RE_CUDA = re.compile(r"CUDA\s+(?:(UMD|KMD)\s+)?Version\s*:\s*(\d+)\.(\d+)", re.IGNORECASE)
+
+
+def parse_cuda_version(text):
+    """Версия CUDA из вывода nvidia-smi: (major, minor) или None. Старые драйверы пишут
+    «CUDA Version: 12.4», новые — «CUDA UMD Version: 13.4» (иногда рядом ещё «CUDA KMD
+    Version»). Берётся версия пользовательского режима (UMD) — именно её видят программы;
+    если её нет — обычная «CUDA Version», затем KMD."""
+    found = {}
+    for kind, major, minor in _RE_CUDA.findall(text or ""):
+        found.setdefault((kind or "").upper(), (int(major), int(minor)))
+    for kind in ("UMD", "", "KMD"):
+        if kind in found:
+            return found[kind]
+    return None
+
+
 def detect_nvidia():
     """Видеокарты NVIDIA по nvidia-smi: [{'name', 'vram_mb', 'driver', 'cc', 'cuda'}].
     cuda — максимальная версия CUDA, которую поддерживает драйвер, кортеж
@@ -186,9 +203,11 @@ def detect_nvidia():
         return []
     cuda = None
     rc2, out2 = _run([exe])
-    m = re.search(r"CUDA Version:\s*(\d+)\.(\d+)", out2)
-    if m:
-        cuda = (int(m.group(1)), int(m.group(2)))
+    cuda = parse_cuda_version(out2)
+    if cuda is None:
+        # Запасной вариант: подробный вывод (там версия записана как «CUDA Version : 13.4»).
+        rc3, out3 = _run([exe, "-q"], timeout=40)
+        cuda = parse_cuda_version(out3)
     gpus = []
     for line in out.splitlines():
         parts = [p.strip() for p in line.split(",")]
@@ -269,12 +288,8 @@ def detect_windows_adapters():
             items = data if isinstance(data, list) else [data]
         except Exception:
             items = []
-    if not items:
-        rc, out = _run(["wmic", "path", "win32_VideoController", "get", "Name,AdapterRAM", "/format:csv"])
-        for line in out.splitlines():
-            parts = [p.strip() for p in line.split(",")]
-            if len(parts) >= 3 and parts[0] and parts[0] != "Node":
-                items.append({"Name": parts[2], "AdapterRAM": _to_float(parts[1])})
+    # WMIC удалён из современных Windows; повторно не вызываем его. Если
+    # PowerShell/CIM недоступен, мастер просто не сможет определить адаптер.
     reg = _registry_vram()
     adapters = []
     for it in items:
@@ -596,14 +611,51 @@ def sha256_file(path, progress=None, cancel=None):
     return h.hexdigest()
 
 
+# Результат проверки SHA-256 готового файла запоминается, чтобы не хэшировать
+# многогигабайтную модель при каждом запуске мастера. Раньше для этого рядом с
+# каждой моделью создавался файл «<имя>.gguf.ok» (его принимали за часть модели);
+# теперь все отметки лежат в одном служебном файле в папке models.
+STAMPS_FILENAME = "_verified_files.json"
+
+
 def _ok_marker(path):
+    """Старый одиночный маркер «<файл>.ok» — только для миграции."""
     return path + ".ok"
 
 
-def _is_verified(dest, expected_size, expected_sha, progress, cancel):
-    """Готовый файл на месте и совпадает с ожидаемым? Результат проверки
-    хэша запоминается в «.ok», чтобы не хэшировать многогигабайтный файл при
-    каждом запуске."""
+def _stamp_of(dest, sha):
+    return {"size": os.path.getsize(dest), "mtime": int(os.path.getmtime(dest)), "sha256": sha}
+
+
+def _stamp_key(dest, store):
+    return os.path.relpath(dest, os.path.dirname(store)).replace(os.sep, "/").lower()
+
+
+def _load_stamps(store):
+    try:
+        with open(store, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _remember_stamp(dest, sha, store):
+    if not store or not sha:
+        return
+    try:
+        data = _load_stamps(store)
+        data[_stamp_key(dest, store)] = _stamp_of(dest, sha)
+        with open(store, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=1)
+    except Exception:
+        pass
+
+
+def _is_verified(dest, expected_size, expected_sha, progress, cancel, store=None):
+    """Готовый файл на месте и совпадает с ожидаемым? Если задан store (файл
+    отметок), результат проверки хэша запоминается в нём. Старые маркеры «.ok»
+    читаются один раз и удаляются."""
     if not os.path.isfile(dest):
         return False
     size = os.path.getsize(dest)
@@ -611,27 +663,25 @@ def _is_verified(dest, expected_size, expected_sha, progress, cancel):
         return False
     if not expected_sha:
         return expected_size is not None
-    marker = _ok_marker(dest)
-    stamp = {"size": size, "mtime": int(os.path.getmtime(dest)), "sha256": expected_sha}
-    try:
-        with open(marker, "r", encoding="utf-8") as f:
-            if json.load(f) == stamp:
-                return True
-    except Exception:
-        pass
-    if sha256_file(dest, progress, cancel) == expected_sha:
-        _write_ok(dest, expected_sha)
-        return True
-    return False
-
-
-def _write_ok(dest, sha):
-    try:
-        stamp = {"size": os.path.getsize(dest), "mtime": int(os.path.getmtime(dest)), "sha256": sha}
-        with open(_ok_marker(dest), "w", encoding="utf-8") as f:
-            json.dump(stamp, f)
-    except Exception:
-        pass
+    stamp = _stamp_of(dest, expected_sha)
+    ok = bool(store) and _load_stamps(store).get(_stamp_key(dest, store)) == stamp
+    legacy = _ok_marker(dest)
+    if not ok and os.path.isfile(legacy):
+        try:
+            with open(legacy, "r", encoding="utf-8") as f:
+                ok = json.load(f) == stamp
+        except Exception:
+            ok = False
+    if not ok:
+        ok = sha256_file(dest, progress, cancel) == expected_sha
+    if ok:
+        _remember_stamp(dest, expected_sha, store)
+    if os.path.isfile(legacy):
+        try:
+            os.remove(legacy)
+        except Exception:
+            pass
+    return ok
 
 
 def _download_once(url, part, expected_size, progress, cancel):
@@ -679,12 +729,13 @@ def _download_once(url, part, expected_size, progress, cancel):
 
 
 def download_file(url, dest, expected_size=None, expected_sha=None, progress=None,
-                  cancel=None, label="", retries=5):
+                  cancel=None, label="", retries=5, store=None):
     """Скачивает url в dest (через dest.part, с докачкой). После скачивания
     сверяет размер и, если известен, SHA-256. progress(done, total, phase),
-    phase = 'download' | 'verify'. Возвращает 'exists' или 'downloaded'."""
+    phase = 'download' | 'verify'. store — файл отметок проверенных файлов
+    (см. STAMPS_FILENAME), необязателен. Возвращает 'exists' или 'downloaded'."""
     os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
-    if _is_verified(dest, expected_size, expected_sha, progress, cancel):
+    if _is_verified(dest, expected_size, expected_sha, progress, cancel, store):
         return "exists"
     if os.path.isfile(dest):
         os.remove(dest)
@@ -714,7 +765,7 @@ def download_file(url, dest, expected_size=None, expected_sha=None, progress=Non
                                 "скачивании, попробуйте ещё раз.").format(label or dest))
     os.replace(part, dest)
     if expected_sha:
-        _write_ok(dest, expected_sha)
+        _remember_stamp(dest, expected_sha, store)
     return "downloaded"
 
 
@@ -946,19 +997,19 @@ MODELS = {
         "mtp": "MTP/mtp-gemma-4-12B-it-Q4_0.gguf",
     },
     "gemma4_q6": {
-        "role": "g4", "folder": "gemma4-12b-q6",
-        "repo": "unsloth/gemma-4-12b-it-GGUF",
-        "model": "gemma-4-12b-it-UD-Q6_K_XL.gguf",
-        "mtp": "MTP/mtp-gemma-4-12b-it-Q8_0.gguf",
+        "role": "g4", "folder": "gemma-4-26b-a4b",
+        "repo": "unsloth/gemma-4-26B-A4B-it-GGUF",
+        "model": "gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf",
+        "mtp": "mtp-gemma-4-26B-A4B-it.gguf",
     },
 }
 
 # Разумные значения запуска по умолчанию (подставляются, только если поля
 # в окне пусты): ngl, np, ctx, MTP.
 DEFAULT_LAUNCH = {
-    "translategemma": (99, 2, 4096, 1),
-    "gemma4_q4": (99, 1, 2048, 2),
-    "gemma4_q6": (99, 1, 2048, 2),
+    "translategemma": ("auto", 2, 4096, 1),
+    "gemma4_q4": ("auto", 1, 2048, 2),
+    "gemma4_q6": ("auto", 1, 2048, 2),
 }
 
 
@@ -1042,10 +1093,14 @@ def list_renpy_sdk_versions(debug_dir=None):
     return result
 
 
-def installed_sdk_versions(sdk_base):
-    """Множество версий Ren'Py SDK, уже лежащих в папке «RenPy SDK»."""
+def installed_sdk_versions(sdk_base, extra_bases=()):
+    """Множество версий Ren'Py SDK, уже лежащих в папке «RenPy SDK» (и в дополнительных
+    папках extra_bases — прежнее расположение рядом с программой)."""
     import renpy_sdk
-    return {".".join(str(n) for n in item["version"]) for item in renpy_sdk.list_installed_sdks(sdk_base)}
+    result = set()
+    for base in (sdk_base,) + tuple(extra_bases):
+        result |= {".".join(str(n) for n in item["version"]) for item in renpy_sdk.list_installed_sdks(base)}
+    return result
 
 
 def _extract_sdk_zip(zip_path, sdk_base, version, cancel=None, progress=None):
@@ -1139,24 +1194,47 @@ def python_exe():
     return exe
 
 
-def install_libretranslate(log=None, cancel=None):
+def install_libretranslate(log=None, cancel=None, status=None):
     """pip install libretranslate в текущий Python. Возвращает путь к
-    libretranslate.exe."""
+    libretranslate.exe. В журнал идут только вехи («Скачиваю…», «Распаковываю…»)
+    и строки ERROR; полный вывод pip показывается, только если установка
+    не удалась. status(текст) — необязательная функция для строки состояния
+    (там мелькает, какой пакет pip обрабатывает сейчас)."""
     import libretranslate_launcher
     log = log or (lambda m: None)
-    cmd = [python_exe(), "-m", "pip", "install", "libretranslate"]
-    log(tr("Запускаю: {0}").format(" ".join(cmd)))
+    status = status or (lambda t: None)
+    # --no-warn-script-location: программа находит libretranslate.exe сама (по
+    # папке Scripts своего Python) и от переменной PATH не зависит, поэтому
+    # предупреждение pip «script is not on PATH» только засоряет журнал.
+    cmd = [python_exe(), "-m", "pip", "install", "--disable-pip-version-check",
+           "--no-warn-script-location", "libretranslate"]
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                 encoding="utf-8", errors="replace", creationflags=flags)
     except Exception as e:
         raise SetupError(tr("Не удалось запустить pip: {0}").format(e))
+    captured = []
+    shown = set()
+    stage = 0
     try:
         for line in proc.stdout:
             line = line.rstrip()
             if line:
-                log("  [pip] " + line)
+                captured.append(line)
+                head = line.lstrip()
+                if head.startswith(("Collecting ", "Downloading ", "Using cached ")):
+                    status("pip: " + head[:110])
+                if stage < 1 and head.startswith("Collecting "):
+                    stage = 1
+                    log(tr("Скачиваю LibreTranslate..."))
+                elif stage < 2 and head.startswith("Installing collected packages"):
+                    stage = 2
+                    log(tr("Распаковываю LibreTranslate..."))
+                    status("pip: " + head[:110])
+                elif head.startswith("ERROR"):
+                    log("  [pip] " + line)
+                    shown.add(line)
             if cancel is not None and cancel.is_set():
                 proc.terminate()
                 raise Cancelled()
@@ -1165,6 +1243,10 @@ def install_libretranslate(log=None, cancel=None):
         if proc.poll() is None:
             proc.terminate()
     if rc != 0:
+        log(tr("Запускаю: {0}").format(" ".join(cmd)))
+        for line in captured[-60:]:
+            if line not in shown:
+                log("  [pip] " + line)
         raise SetupError(tr("pip завершился с ошибкой (код {0}) — подробности в журнале выше. "
                             "Если пакеты для вашей версии Python не нашлись, попробуйте "
                             "поставить Python 3.12–3.14.").format(rc))

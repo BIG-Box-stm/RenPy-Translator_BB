@@ -435,24 +435,94 @@ def project_root_of(game_dir):
     return os.path.dirname(norm) if os.path.basename(norm).lower() == "game" else norm
 
 
+def _write_backup_readme(root, arc_names):
+    readme = (
+        tr("Резервная копия файлов, которые изменила программа Universal RenPy "
+           "Translator\n"
+           "Обновлена: {when}\n\n"
+           "Архив: {zip_name} (лежит в корне игры)\n"
+           "Внутри (пути указаны от корня игры; каждый файл попадает в архив один "
+           "раз — перед своей первой правкой, поэтому в нём всегда первоначальный "
+           "вариант):\n{names}\n\n"
+           "Как вернуть файлы, если после правок что-то пошло не так:\n"
+           "1. Распакуйте архив {zip_name} ПРЯМО В ЭТУ ПАПКУ с заменой "
+           "существующих файлов:\n   {root}\n"
+           "   (пути внутри архива уже содержат папку game и вложенные папки, "
+           "файлы встанут на свои места).\n"
+           "2. Если рядом с этими файлами лежат одноимённые .rpyc "
+           "(например gui.rpyc, screens.rpyc) — удалите их: Ren'Py пересоберёт их сам.\n\n"
+           "Новые файлы добавляются в архив по мере правок (шрифты и меню языка; "
+           "автоисправление ошибок при создании файлов перевода); уже сохранённые "
+           "файлы не перезаписываются.\n")
+    ).format(
+        when=time.strftime("%Y-%m-%d %H:%M:%S"),
+        zip_name=BACKUP_ZIP_NAME,
+        names="\n".join("   " + n for n in sorted(arc_names)),
+        root=root,
+    )
+    with open(os.path.join(root, BACKUP_README_NAME), "w", encoding="utf-8-sig") as f:
+        f.write(readme)
+
+
+def backup_files(root, paths, log=None):
+    """Кладёт файлы paths в резервный архив в КОРНЕ игры (root; не в game/ — Ren'Py читает
+    любые .rpy внутри game, и копия дала бы двойные определения), с сохранением вложенности
+    папок относительно корня. Архив создаётся при первой необходимости и дополняется:
+    файл, который уже лежит в архиве, НЕ перезаписывается — в нём всегда самая первая
+    (нетронутая) версия. Рядом обновляется текстовая инструкция по откату.
+    Возвращает список относительных путей, добавленных в архив сейчас (пустой — всё уже было),
+    либо None при ошибке — тогда вызывающий код не должен менять эти файлы."""
+    log = log or (lambda msg: None)
+    zip_path = os.path.join(root, BACKUP_ZIP_NAME)
+    try:
+        existing = set()
+        if os.path.isfile(zip_path):
+            with zipfile.ZipFile(zip_path) as zf:
+                existing = set(zf.namelist())
+        todo = []
+        for path in paths:
+            arc = os.path.relpath(path, root).replace(os.sep, "/")
+            if arc not in existing and os.path.isfile(path) and arc not in [a for _p, a in todo]:
+                todo.append((path, arc))
+        if todo:
+            with zipfile.ZipFile(zip_path, "a", zipfile.ZIP_DEFLATED) as zf:
+                for path, arc in todo:
+                    zf.write(path, arc)
+        added = [arc for _p, arc in todo]
+        if added or (existing and not os.path.isfile(os.path.join(root, BACKUP_README_NAME))):
+            _write_backup_readme(root, existing | set(added))
+    except Exception as e:
+        log(tr("  ОШИБКА создания резервной копии: {0}").format(e))
+        return None
+    if added:
+        if existing:
+            log(tr("  В резервную копию добавлено файлов: {0} ({1}).").format(len(added), zip_path))
+        else:
+            log(tr("  Резервная копия создана: {0} (инструкция по откату: {1}).").format(
+                zip_path, BACKUP_README_NAME))
+    return added
+
+
+def restore_from_backup(root, path):
+    """Возвращает файл path в первоначальный вид из резервного архива. True — восстановлен,
+    False — в архиве его нет (или архива нет)."""
+    zip_path = os.path.join(root, BACKUP_ZIP_NAME)
+    arc = os.path.relpath(path, root).replace(os.sep, "/")
+    try:
+        with zipfile.ZipFile(zip_path) as zf:
+            data = zf.read(arc)
+        with open(path, "wb") as f:
+            f.write(data)
+        return True
+    except Exception:
+        return False
+
+
 def backup_originals(game_dir, log=None):
-    """Перед первой правкой кладёт в КОРЕНЬ игры (не в game/) zip-архив с
-    исходными gui.rpy и screens.rpy — с сохранением вложенности папок
-    относительно корня (например game/scripts/GUI/screens.rpy) — и рядом
-    текстовый файл с объяснением, куда и как распаковать архив, чтобы всё
-    вернуть. Если архив уже есть, он НЕ перезаписывается: в нём остаются
-    самые первые, нетронутые оригиналы. Почему не просто копии .rpy.bak
-    внутри game/: Ren'Py читает все файлы .rpy в game/ и подпапках, и копия
-    с тем же содержимым дала бы ошибку двойных определений.
-    Возвращает 'created' / 'exists' / 'nothing' / 'error'."""
+    """Перед первой правкой кладёт в резервный архив (корень игры) исходные gui.rpy и
+    screens.rpy (см. backup_files()). Возвращает 'created' / 'exists' / 'nothing' / 'error'."""
     log = log or (lambda msg: None)
     root = project_root_of(game_dir)
-    zip_path = os.path.join(root, BACKUP_ZIP_NAME)
-    if os.path.isfile(zip_path):
-        log(tr("  Резервная копия уже есть ({0}) — не перезаписываю, в ней остаются "
-            "первоначальные файлы.").format(zip_path))
-        return "exists"
-
     files = []
     for name in ("gui.rpy", "screens.rpy"):
         try:
@@ -465,42 +535,13 @@ def backup_originals(game_dir, log=None):
     if not files:
         log(tr("  Резервная копия: gui.rpy и screens.rpy не найдены — копировать нечего."))
         return "nothing"
-
-    try:
-        arc_names = []
-        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-            for path in files:
-                arc = os.path.relpath(path, root).replace(os.sep, "/")
-                zf.write(path, arc)
-                arc_names.append(arc)
-        readme = (
-            tr("Резервная копия файлов, которые изменила программа Universal RenPy "
-            "Translator\n"
-            "Создана: {when}\n\n"
-            "Архив: {zip_name} (лежит в корне игры)\n"
-            "Внутри (пути указаны от корня игры):\n{names}\n\n"
-            "Как вернуть файлы, если после правок что-то пошло не так:\n"
-            "1. Распакуйте архив {zip_name} ПРЯМО В ЭТУ ПАПКУ с заменой "
-            "существующих файлов:\n   {root}\n"
-            "   (пути внутри архива уже содержат папку game и вложенные папки, "
-            "файлы встанут на свои места).\n"
-            "2. Если рядом с этими файлами лежат одноимённые .rpyc "
-            "(gui.rpyc, screens.rpyc) — удалите их: Ren'Py пересоберёт их сам.\n\n"
-            "Архив создаётся один раз, до первой правки, и больше не "
-            "перезаписывается.\n")
-        ).format(
-            when=time.strftime("%Y-%m-%d %H:%M:%S"),
-            zip_name=BACKUP_ZIP_NAME,
-            names="\n".join("   " + n for n in arc_names),
-            root=root,
-        )
-        with open(os.path.join(root, BACKUP_README_NAME), "w", encoding="utf-8-sig") as f:
-            f.write(readme)
-    except Exception as e:
-        log(tr("  ОШИБКА создания резервной копии: {0}").format(e))
+    added = backup_files(root, files, log=log)
+    if added is None:
         return "error"
-    log(tr("  Резервная копия создана: {0} (инструкция по откату: {1}).").format(
-        zip_path, BACKUP_README_NAME))
+    if not added:
+        log(tr("  Резервная копия уже есть ({0}) — не перезаписываю, в ней остаются "
+               "первоначальные файлы.").format(os.path.join(root, BACKUP_ZIP_NAME)))
+        return "exists"
     return "created"
 
 

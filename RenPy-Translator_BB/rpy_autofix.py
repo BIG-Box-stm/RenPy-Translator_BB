@@ -51,6 +51,7 @@ Ren'Py SDK. Когда он падает при команде "translate", он
 """
 
 from i18n import tr
+import os
 import re
 
 _RE_UNESCAPED_QUOTE = re.compile(r'(?<!\\)"')
@@ -163,3 +164,95 @@ def delete_line(lines, line_no):
     removed = new_lines[idx].rstrip("\r\n")
     del new_lines[idx]
     return new_lines, removed
+
+
+# ---------------------------------------------------------------------------
+# Продолжение строки через "\" в файлах с переносами Windows (CRLF)
+# ---------------------------------------------------------------------------
+# Ren'Py 7 склеивает строки через "\" только если сразу за обратной косой чертой
+# идёт "\n". Если там "\r\n" (файл с переносами Windows — именно так unrpyc пишет
+# файлы на Windows), склейки нет: каждая физическая строка становится отдельным
+# оператором. Для длинных кортежей вида
+#     credits = (...), (...), \
+#     (...), \
+# это даёт сотни ошибок "expected statement" (строки без отступа заканчивают блок
+# init python:). Python сам такие строки склеивает, поэтому в блоке, где строки
+# "уцелели", возникает уже другая ошибка ("can't assign to literal"): склеились
+# соседние присваивания. Лечится заменой "\r\n" на "\n" после обратной косой черты.
+
+
+def in_continuation_chain(lines, line_no):
+    """True, если строка line_no (с 1) входит в цепочку продолжений через "\": сама
+    заканчивается на "\" или предыдущая заканчивается на "\". Такие строки нельзя
+    удалять по одной: удаление склеивает соседние операторы и портит остальной код."""
+    idx = line_no - 1
+    if idx < 0 or idx >= len(lines):
+        return False
+    if lines[idx].rstrip("\r\n").endswith("\\"):
+        return True
+    return idx > 0 and lines[idx - 1].rstrip("\r\n").endswith("\\")
+
+
+def has_backslash_crlf(lines):
+    return any(l.endswith("\\\r\n") for l in lines)
+
+
+def fix_backslash_crlf(lines):
+    """Заменяет "\\\r\n" на "\\\n" (остальные переносы строк не трогает). Возвращает
+    (новые_строки, сколько_строк_исправлено)."""
+    out = []
+    changed = 0
+    for l in lines:
+        if l.endswith("\\\r\n"):
+            l = l[:-2] + "\n"
+            changed += 1
+        out.append(l)
+    return out, changed
+
+
+def apply_file_level_fix(lines, line_numbers):
+    """Исправления, которые относятся ко всему файлу, а не к одной строке. line_numbers —
+    номера строк с ошибками SDK в этом файле. Возвращает (новые_строки, описание) либо
+    (lines, None), если правило не подошло."""
+    if has_backslash_crlf(lines) and any(in_continuation_chain(lines, n) for n in line_numbers):
+        new_lines, changed = fix_backslash_crlf(lines)
+        if changed:
+            return new_lines, tr(
+                "перенос строки Windows (CRLF) после «\\» мешал Ren'Py склеить строки — "
+                "исправлено строк: {0}").format(changed)
+    return lines, None
+
+
+def normalize_tree(game_dir, backup=None, log=None):
+    """Профилактика: во всех .rpy игры (кроме game/tl) заменяет "\\\r\n" на "\\\n" (см. выше).
+    backup(paths) -> bool — делает резервную копию перед правкой (если вернула
+    не True, файл не трогается). Возвращает число исправленных файлов."""
+    log = log or (lambda msg: None)
+    fixed = 0
+    for root, dirs, files in os.walk(game_dir):
+        dirs[:] = [d for d in dirs if d.lower() != "tl"]
+        for name in files:
+            if not name.lower().endswith(".rpy"):
+                continue
+            path = os.path.join(root, name)
+            try:
+                with open(path, "r", encoding="utf-8", newline="") as f:
+                    lines = f.readlines()
+            except Exception:
+                continue
+            if not has_backslash_crlf(lines):
+                continue
+            if backup is not None and not backup([path]):
+                log(tr("  {0}: не удалось сделать резервную копию — файл не изменён.").format(name))
+                continue
+            new_lines, changed = fix_backslash_crlf(lines)
+            try:
+                with open(path, "w", encoding="utf-8", newline="") as f:
+                    f.writelines(new_lines)
+            except Exception as e:
+                log(tr("  {0}: ОШИБКА записи ({1})").format(name, e))
+                continue
+            fixed += 1
+            log(tr("  {0}: перенос строки Windows (CRLF) после «\\» мешал Ren'Py склеить строки — "
+                   "исправлено строк: {1}").format(os.path.relpath(path, game_dir).replace(os.sep, "/"), changed))
+    return fixed

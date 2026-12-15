@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Universal RenPy Translator (свободная утилита)
+RenPy-Translator_BB (свободная утилита)
 ------------------------------------------------
 Программа с окном для автоматического перевода уже сгенерированных
 файлов перевода Ren'Py (game/tl/<язык>/*.rpy) через Google Translate,
@@ -33,9 +33,14 @@ import hashlib
 import os
 import queue
 import re
+import shutil
+import subprocess
+import tempfile
 import threading
 import time
 import traceback
+import urllib.error
+import urllib.request
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
@@ -43,6 +48,7 @@ import character_names
 import core
 import deepl_translate
 import editor_store
+import engine_tl
 import eta
 import game_patcher
 import gemma4_translate
@@ -55,14 +61,17 @@ import libretranslate_translate
 import project
 import prompts
 import renpy_sdk
+import renpy_save_gui
+import renpy_tl_generator
 import rpa_tools
 import rpy_autofix
+import rpy_quarantine
 import setup_wizard
 import translate_gemma
 import ui_editor
 import unrpyc_manager
 
-APP_TITLE = "Universal RenPy Translator"
+APP_TITLE = "RenPy-Translator_BB"
 
 # Небольшой набор популярных языков для "Язык оригинала"/"Язык
 # перевода". Код языка — стандартный код Google Translate. Список можно
@@ -113,12 +122,24 @@ def lang_code(display, default):
 # Движки перевода: (внутренний ключ, название). Название содержит латинское имя
 # сервиса, по которому движок опознаётся на любом языке интерфейса.
 ENGINE_CHOICES = [
-    ("google", mark("Google Translate (без ключа)")),
-    ("deepl", mark("DeepL (нужен ключ API)")),
-    ("libretranslate", mark("LibreTranslate (офлайн, локально)")),
-    ("gemma", mark("Translate Gemma (офлайн)")),
-    ("gemma4", mark("Gemma 4 (офлайн)")),
+    ("google", mark("Google Translate (онлайн)")),
+    ("deepl", mark("DeepL (онлайн)")),
+    ("libretranslate", mark("LibreTranslate (оффлайн)")),
+    ("gemma", mark("Translate Gemma (оффлайн)")),
+    ("gemma4", mark("Gemma 4 (оффлайн)")),
 ]
+
+
+# «Тип перевода» (параметры выборки Gemma, см. gemma_launcher.SAMPLING_PRESETS).
+MODE_NAMES = [mark("Точный"), mark("Баланс"), mark("Свободный")]
+
+
+def mode_display(code):
+    return tr(gemma_launcher.MODE_LABELS.get(code, gemma_launcher.MODE_LABELS[gemma_launcher.DEFAULT_MODE]))
+
+
+def mode_choices():
+    return [mode_display(c) for c in gemma_launcher.TRANSLATION_MODES]
 
 
 def engine_display(key):
@@ -218,17 +239,20 @@ class _GenerateResult:
     удобная обёртка, чтобы _generate_tl_worker мог организовать несколько
     попыток подряд, не полагаясь на исключения для управления потоком."""
 
-    def __init__(self, ok, output_lines):
+    def __init__(self, ok, output_lines, silent=False):
         self.ok = ok
         self.output_lines = output_lines
+        # SDK завершился без ошибки, но файлов перевода нет (типично для игр с проверкой клиента магазина).
+        self.silent = silent
 
 
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
+        self._install_layout_independent_shortcuts()
         self.title(APP_TITLE)
-        self.geometry("900x680")
-        self.minsize(820, 560)
+        self.geometry("900x800")
+        self.minsize(720, 680)
 
         self.project_path = tk.StringVar()
         self.tl_dir = None
@@ -241,9 +265,19 @@ class App(tk.Tk):
         self.fonts_bundle_dir = os.path.join(self.script_dir, "game")
         self.settings_path = os.path.join(self.script_dir, "_translator_settings.json")
         self.settings = project.load_settings(self.settings_path)
+        # Восстанавливаем размер главного окна.
+        try:
+            width = int(self.settings.get("window_width", 900))
+            height = int(self.settings.get("window_height", 800))
+            width = max(720, width)
+            height = max(680, height)
+            self.geometry(f"{width}x{height}")
+        except (ValueError, TypeError):
+            self.geometry("900x800")
         # Самый первый запуск (файла настроек ещё нет): откроется «Мастер установки».
         self._first_run = not self.settings
         self._wizard = None
+        self._editor = None
         # Язык интерфейса: сохранённый; при самом первом запуске (настроек ещё
         # нет) — язык системы; у старых установок без этой настройки — русский.
         if "ui_language" in self.settings:
@@ -258,6 +292,8 @@ class App(tk.Tk):
         # Строка под выбором папки игры: определённая версия Ren'Py и SDK
         # (SDK берутся из папки "RenPy SDK" рядом с программой, см. renpy_sdk.py).
         self.renpy_info_var = tk.StringVar(value="")
+        # «Использовать последний SDK»: намеренно не сохраняется между запусками.
+        self.use_latest_sdk_var = tk.BooleanVar(value=False)
         self.src_lang_var = tk.StringVar(value=lang_display("en"))
         self.dest_lang_var = tk.StringVar(value=lang_display("ru"))
         self.overwrite_var = tk.BooleanVar(value=False)
@@ -276,7 +312,7 @@ class App(tk.Tk):
         self.libre_url_var = tk.StringVar(value=libretranslate_translate.DEFAULT_URL)
         self.libre_key_var = tk.StringVar()
         self.google_key_var.trace_add("write", lambda *a: self._refresh_defaults_hint())
-        self.marker_var = tk.StringVar(value=tr(core.NO_MARKER_LABEL))
+        self.marker_var = tk.StringVar(value=core.DEFAULT_MARKER_TEMPLATE)
         # Служебное (нередактируемое) поле «Код перевода»: код языка перевода
         # для Ren'Py и имя папки game/tl/<код> (см. _update_lang_code).
         self.lang_code_var = tk.StringVar(value="ru")
@@ -302,6 +338,11 @@ class App(tk.Tk):
         self.gemma4_ntokens_var = tk.StringVar()
         self.gemma4_mtp_var = tk.StringVar()   # «Предлагать MTP токенов» (пусто/0 — без MTP)
         self.gemma4_url_var = tk.StringVar(value=gemma4_translate.DEFAULT_URL)
+        # «Тип перевода» для нейросетевых движков (Gemma): параметры выборки задаются при
+        # запуске сервера. _server_info: {"gemma"|"gemma4": {"proc": Popen, "mode": код}} —
+        # какие серверы запущены этой программой и с каким типом (для запроса на перезапуск).
+        self.mode_var = tk.StringVar(value=mode_display(gemma_launcher.DEFAULT_MODE))
+        self._server_info = {}
         # Выбор промпта для нейросетевых движков (см. prompts.py).
         self.prompt_var = tk.StringVar(value=prompts.default_label())
         # «Учитывать пол говорящего».
@@ -352,7 +393,7 @@ class App(tk.Tk):
 
         ttk.Label(
             header_row,
-            text=tr("Папка игры (или папка проекта с папкой game):")
+            text=tr("Папка игры:")
         ).pack(side="left", anchor="w")
 
         ui_lang_combo = ttk.Combobox(
@@ -373,7 +414,13 @@ class App(tk.Tk):
             text="Language / Язык / 语言 / Idioma:"
         ).pack(side="right", padx=(0, 6))
 
-        # Кнопка мастера установки — посередине верхней строки.
+        # Кнопки мастера и редактора сохранений — посередине верхней строки.
+        # Редактор активируется только после выбора папки игры.
+        self.save_editor_btn = ttk.Button(
+            header_row, text=tr("Редактор сохранений"), command=self._open_save_editor,
+            state="disabled",
+        )
+        self.save_editor_btn.pack(side="left", expand=True, padx=(12, 0))
         self.wizard_btn = ttk.Button(
             header_row, text=tr("Мастер установки"), command=self._open_wizard
         )
@@ -399,12 +446,25 @@ class App(tk.Tk):
             text=tr("Перезаписать уже раскомпилированные .rpy (--clobber)"),
             variable=self.clobber_var,
         ).pack(side="left")
+        # Справа — «Удалить запакованные .rpa» (освобождает место после распаковки),
+        # левее неё — «Подготовить игру».
+        self.delete_rpa_btn = ttk.Button(
+            row_prepare_opts, text=tr("Удалить запакованные .rpa"),
+            command=self._delete_rpa, state="disabled",
+        )
+        self.delete_rpa_btn.pack(side="right")
         self.prepare_btn = ttk.Button(
             row_prepare_opts, text=tr("Подготовить игру (распаковать .rpa / .rpyc)"),
             command=self._start_prepare, state="disabled",
         )
-        self.prepare_btn.pack(side="right")
-        ttk.Label(frame_top, textvariable=self.renpy_info_var).pack(anchor="w", pady=(4, 0))
+        self.prepare_btn.pack(side="right", padx=(0, 8))
+        row_renpy_info = ttk.Frame(frame_top)
+        row_renpy_info.pack(fill="x", pady=(4, 0))
+        ttk.Label(row_renpy_info, textvariable=self.renpy_info_var).pack(side="left")
+        ttk.Checkbutton(
+            row_renpy_info, text=tr("Использовать последний SDK"),
+            variable=self.use_latest_sdk_var, command=self._update_renpy_info,
+        ).pack(side="left", padx=(16, 0))
 
         # --- Переводчик + ключ DeepL + LibreTranslate --------------------
         frame_engine = ttk.Frame(self)
@@ -558,6 +618,16 @@ class App(tk.Tk):
             postcommand=self._refresh_prompt_list,
         )
         self.prompt_combo.grid(row=1, column=1, sticky="w", padx=8, pady=(0, 0))
+        # «Тип перевода» — правее промпта (на ячейках «Задержка запросов», которых у
+        # нейросетевых движков нет), см. _on_engine_changed().
+        self.mode_label = ttk.Label(group_translate, text=tr("Тип перевода:"))
+        self.mode_label.grid(row=0, column=2, sticky="w", **gt_pad)
+        self.mode_combo = ttk.Combobox(
+            group_translate, textvariable=self.mode_var, state="readonly", width=11,
+            values=mode_choices(),
+        )
+        self.mode_combo.grid(row=1, column=2, sticky="w", padx=8, pady=(0, 0))
+        self.mode_combo.bind("<<ComboboxSelected>>", self._on_mode_changed)
         self.batch_defaults_label = ttk.Label(group_translate, text="", justify="left")
         self.batch_defaults_label.grid(row=2, column=0, columnspan=3, sticky="w", padx=8, pady=(2, 0))
         self.batch_note_label = ttk.Label(
@@ -605,7 +675,16 @@ class App(tk.Tk):
             group_lang, text=tr("Сгенерировать файлы перевода"),
             command=self._generate_tl_files, state="disabled",
         )
-        self.generate_tl_btn.grid(row=2, column=0, columnspan=3, sticky="we", padx=8, pady=(6, 8))
+        self.generate_tl_btn.grid(row=2, column=0, columnspan=3, sticky="we", padx=8, pady=(6, 3))
+        # Экспериментальный встроенный генератор (без Ren'Py SDK, только
+        # НОВАЯ языковая папка) — см. renpy_tl_generator.py.
+        self.generate_tl_experimental_btn = ttk.Button(
+            group_lang, text=tr("Экспериментально — создать без SDK"),
+            command=self._generate_tl_files_experimental, state="disabled",
+        )
+        self.generate_tl_experimental_btn.grid(
+            row=3, column=0, columnspan=3, sticky="we", padx=8, pady=(3, 8),
+        )
 
         # --- Опции + кнопки перевода/шрифтов -----------------------------
         frame_opts = ttk.Frame(self)
@@ -762,9 +841,9 @@ class App(tk.Tk):
             return False
 
     def _wizard_apply(self, updates):
-        """Мастер сообщает пути и значения запуска: записываем их в поля окна
-        и настройки. Числовые поля заполняются только если они пустые —
-        свои настроенные значения мастер не перетирает."""
+        """Мастер сообщает установленные пути и настройки. Параметры запуска
+        llama.cpp мастер не подставляет: их поля остаются пустыми, пока
+        пользователь сам не введёт значения."""
         if updates.get("llama_folder"):
             self.gemma_llama_folder_var.set(updates["llama_folder"])
             self.settings["gemma_llama_folder"] = updates["llama_folder"]
@@ -776,14 +855,6 @@ class App(tk.Tk):
             self.settings["gemma4_model_path"] = updates["g4_model"]
         for model, mtp_name in (updates.get("mtp_choices") or {}).items():
             self.settings.setdefault("mtp_choices", {})[model] = mtp_name
-        groups = {
-            "tg": (self.gemma_ngl_var, self.gemma_np_var, self.gemma_ctx_var, self.gemma_mtp_var),
-            "g4": (self.gemma4_ngl_var, self.gemma4_np_var, self.gemma4_ctx_var, self.gemma4_mtp_var),
-        }
-        for group, values in (updates.get("defaults") or {}).items():
-            for var, value in zip(groups[group], values):
-                if not var.get().strip():
-                    var.set(str(value))
         if updates.get("engine"):
             self.engine_var.set(engine_display(updates["engine"]))
             self._on_engine_changed()
@@ -928,13 +999,18 @@ class App(tk.Tk):
         self._update_renpy_info()
         self.prepare_btn.configure(state="normal" if self.game_dir else "disabled")
         self.generate_tl_btn.configure(state="normal" if self.game_dir else "disabled")
+        self.generate_tl_experimental_btn.configure(state="normal" if self.game_dir else "disabled")
         self.update_fonts_btn.configure(state="normal" if self.game_dir else "disabled")
+        self.delete_rpa_btn.configure(state="normal" if self.game_dir else "disabled")
+        self.save_editor_btn.configure(state="normal" if self.game_dir else "disabled")
 
         # Папка game/tl создаётся самим Ren'Py SDK («Сгенерировать файлы
         # перевода») — при первом выборе папки игры её вполне ожидаемо ещё
         # нет, поэтому предупреждений здесь не нужно. Какая именно языковая
         # папка внутри неё используется, определяет «Код перевода».
         self.tl_dir = project.find_tl_dir(path)
+        if self.game_dir:
+            self._restore_quarantine_leftovers(game_patcher.project_root_of(self.game_dir))
 
     def _lang_dir_or_warn(self):
         """Папка перевода game/tl/<Код перевода> или None (с сообщением
@@ -986,6 +1062,39 @@ class App(tk.Tk):
             messagebox.showerror(tr("Ошибка"), tr("Не удалось сохранить журнал: {0}").format(e))
             return
         messagebox.showinfo(tr("Готово"), tr("Журнал сохранён:\n{0}").format(path))
+
+    def _install_layout_independent_shortcuts(self):
+        """Ctrl+C / Ctrl+V / Ctrl+X / Ctrl+A на любой раскладке (в том числе русской).
+        Tk привязывает копирование к keysym «c», а при русской раскладке keysym другой
+        (Cyrillic_es), поэтому стандартная привязка не срабатывает. Зато символ, который
+        Windows присылает для Ctrl+буква, от раскладки не зависит: \x03 / \x16 / \x18 / \x01.
+        Обработчик общий для всех окон программы (журнал, поля ввода, редактор, мастер)."""
+        def on_ctrl_key(event):
+            if event.keysym.lower() in ("c", "v", "x", "a", "insert"):
+                return None                      # латинская раскладка — работают стандартные привязки Tk
+            w = event.widget
+            ch = event.char
+            if ch == "\x03":
+                w.event_generate("<<Copy>>")
+            elif ch == "\x16":
+                w.event_generate("<<Paste>>")
+            elif ch == "\x18":
+                w.event_generate("<<Cut>>")
+            elif ch == "\x01":
+                try:
+                    if isinstance(w, tk.Text):
+                        w.tag_add("sel", "1.0", "end-1c")
+                    else:
+                        w.select_range(0, "end")
+                        w.icursor("end")
+                except tk.TclError:
+                    pass
+            else:
+                return None
+            return "break"
+
+        for cls in ("Text", "Entry", "TEntry", "TCombobox"):
+            self.bind_class(cls, "<Control-KeyPress>", on_ctrl_key)
 
     def _log_text_keypress(self, event):
         """Журнал должен оставаться доступным только для чтения, но при
@@ -1084,11 +1193,8 @@ class App(tk.Tk):
         # промпт для всех строк.
         self._update_gender_widgets()
         show_prompt = show_gemma or show_gemma4
-        for w in (self.prompt_label, self.prompt_combo):
+        for w in (self.prompt_label, self.prompt_combo, self.mode_label, self.mode_combo):
             w.grid() if show_prompt else w.grid_remove()
-        self.prompt_label.configure(
-            text=tr("Промпт (меню/интерфейс):") if show_gemma else tr("Промпт:")
-        )
 
         # У Translate Gemma нет пакетного перевода (каждая строка зависит
         # от предыдущей) — поля "Строк в пачке"/"Задержка запросов" ей не
@@ -1139,24 +1245,62 @@ class App(tk.Tk):
     def _log(self, msg):
         self.log_queue.put(msg)
 
+    def _log_gap(self):
+        """Пустая строка между блоками разных операций (если журнал не пуст и последняя
+        строка ещё не пустая). Внутри одного блока такие строки не ставятся."""
+        self.log_queue.put("__GAP__")
+
+    def _insert_gap(self):
+        if self.log_text.index("end-1c") == "1.0":
+            return
+        if self.log_text.get("end-3c", "end-1c").endswith("\n\n"):
+            return
+        self.log_text.insert("end", "\n")
+        self.log_text.see("end")
+
+    def _announce_long_operation(self):
+        """Одно сообщение в начале долгой операции (распаковка, unrpyc, SDK): журнал может
+        долго молчать, и пользователь должен знать, что это нормально."""
+        self._log_gap()
+        self._log(tr("Журнал может долго не обновляться (зависит напрямую от размера игры), "
+                     "программа всё равно работает, даже если продолжительно нет никаких "
+                     "обновлений. По окончанию работы ниже обязательно будет сообщение."))
+        self._log_gap()
+
     def _poll_queue(self):
         try:
             while True:
                 msg = self.log_queue.get_nowait()
+                if isinstance(msg, tuple) and msg[0] == "__CALL__":
+                    _tag, fn, done, holder = msg
+                    try:
+                        holder["v"] = fn()
+                    except Exception as e:
+                        holder["e"] = e
+                    finally:
+                        done.set()
+                    continue
+                if msg == "__GAP__":
+                    self._insert_gap()
+                    continue
                 if msg == "__DONE__":
                     self._on_finished()
                     continue
                 if msg == "__PREPARE_DONE__":
                     self.prepare_btn.configure(state="normal" if self.game_dir else "disabled")
                     self.generate_tl_btn.configure(state="normal" if self.game_dir else "disabled")
+                    self.generate_tl_experimental_btn.configure(state="normal" if self.game_dir else "disabled")
                     self.update_fonts_btn.configure(state="normal" if self.game_dir else "disabled")
+                    self.delete_rpa_btn.configure(state="normal" if self.game_dir else "disabled")
                     self.start_btn.configure(state="normal")
                     self.status_var.set("")
                     continue
                 if msg == "__GENERATE_TL_DONE__":
                     self.prepare_btn.configure(state="normal" if self.game_dir else "disabled")
                     self.generate_tl_btn.configure(state="normal" if self.game_dir else "disabled")
+                    self.generate_tl_experimental_btn.configure(state="normal" if self.game_dir else "disabled")
                     self.update_fonts_btn.configure(state="normal" if self.game_dir else "disabled")
+                    self.delete_rpa_btn.configure(state="normal" if self.game_dir else "disabled")
                     self.start_btn.configure(state="normal")
                     self.status_var.set("")
                     self._refresh_project_dirs(show_warnings=False)
@@ -1164,7 +1308,9 @@ class App(tk.Tk):
                 if msg == "__UPDATE_FONTS_DONE__":
                     self.prepare_btn.configure(state="normal" if self.game_dir else "disabled")
                     self.generate_tl_btn.configure(state="normal" if self.game_dir else "disabled")
+                    self.generate_tl_experimental_btn.configure(state="normal" if self.game_dir else "disabled")
                     self.update_fonts_btn.configure(state="normal" if self.game_dir else "disabled")
+                    self.delete_rpa_btn.configure(state="normal" if self.game_dir else "disabled")
                     self.start_btn.configure(state="normal")
                     self.status_var.set("")
                     continue
@@ -1262,10 +1408,21 @@ class App(tk.Tk):
                 "правили бы одни и те же файлы. Дождитесь окончания или нажмите «Остановить»."),
             )
             return
-        ui_editor.EditorWindow(
+        if self._editor_open():
+            self._editor.lift()
+            self._editor.focus_force()
+            return
+        self._editor = ui_editor.EditorWindow(
             self, lang_dir, lang_folder, log=self._log,
             dest_code=lang_code(self.dest_lang_var.get(), "ru"),
             export_dir=self.script_dir, prompt_loader=self._export_prompt)
+
+    def _editor_open(self):
+        w = getattr(self, "_editor", None)
+        try:
+            return bool(w is not None and w.winfo_exists())
+        except Exception:
+            return False
 
     def _export_prompt(self):
         """(текст выбранного в главном окне промпта | None, язык оригинала, язык
@@ -1275,6 +1432,102 @@ class App(tk.Tk):
         filename = prompts.file_for_label(self.prompt_var.get())
         text = prompts.load_file(filename, log=self._log, src_lang=src, dest_lang=dest) if filename else None
         return text, src, dest
+
+    # ------------------------------------------------------------------
+    # «Тип перевода» и перезапуск сервера
+    # ------------------------------------------------------------------
+    def _mode_code(self):
+        """Код типа перевода по тексту из списка (на любом языке интерфейса)."""
+        shown = self.mode_var.get()
+        for code in gemma_launcher.TRANSLATION_MODES:
+            if shown in (gemma_launcher.MODE_LABELS[code], mode_display(code)):
+                return code
+        return gemma_launcher.DEFAULT_MODE
+
+    def _server_alive(self, base_url):
+        """Отвечает ли что-нибудь на адресе llama-server (/health)."""
+        try:
+            urllib.request.urlopen(base_url.rstrip("/") + "/health", timeout=0.7).close()
+            return True
+        except urllib.error.HTTPError:
+            return True          # сервер есть (например, ещё загружает модель — 503)
+        except Exception:
+            return False
+
+    def _on_mode_changed(self, _event=None):
+        """Смена «Типа перевода». Параметры выборки задаются при запуске llama-server,
+        поэтому у уже запущенного сервера тип не изменится без перезапуска: предлагаем
+        перезапустить (если сервер запущен этой программой) либо отменить смену."""
+        engine = self._current_engine_key()
+        if engine not in ("gemma", "gemma4"):
+            return
+        new_mode = self._mode_code()
+        info = self._server_info.get(engine)
+        title = "Translate Gemma" if engine == "gemma" else "Gemma 4"
+        ours = bool(info) and info["proc"].poll() is None
+        if info and not ours:
+            self._server_info.pop(engine, None)      # окно сервера закрыли
+            info = None
+        if ours and new_mode == info["mode"]:
+            return
+        url_var = self.gemma_url_var if engine == "gemma" else self.gemma4_url_var
+        default_url = translate_gemma.DEFAULT_URL if engine == "gemma" else gemma4_translate.DEFAULT_URL
+        external = (not ours) and self._server_alive(url_var.get().strip() or default_url)
+        if not ours and not external:
+            return          # сервер не запущен — тип применится при запуске
+        if self.worker_thread is not None and self.worker_thread.is_alive():
+            messagebox.showinfo(
+                tr("Тип перевода"),
+                tr("Пока идёт перевод, сменить тип перевода нельзя: сервер пришлось бы "
+                   "перезапускать. Дождитесь окончания или нажмите «Остановить»."))
+            self._revert_mode(info)
+            return
+        if external:
+            messagebox.showinfo(
+                tr("Тип перевода"),
+                tr("Сервер {0} уже запущен (не этой программой). Тип перевода применяется при "
+                   "запуске сервера: закройте его окно и запустите заново кнопкой «Запустить …».")
+                .format(title))
+            return
+        if not self._ask_restart_server(title):
+            self._revert_mode(info)
+            return
+        started = self._start_launch_gemma(restart_proc=info["proc"]) if engine == "gemma" \
+            else self._start_launch_gemma4(restart_proc=info["proc"])
+        if not started:
+            self._revert_mode(info)
+
+    def _revert_mode(self, info):
+        """Возвращает в списке тип, с которым сервер реально запущен."""
+        if info:
+            self.mode_var.set(mode_display(info["mode"]))
+
+    def _ask_restart_server(self, title):
+        """Окно «Перезапустить / Отменить». True — перезапустить."""
+        result = {"ok": False}
+        dlg = tk.Toplevel(self)
+        dlg.title(tr("Тип перевода"))
+        dlg.transient(self)
+        dlg.resizable(False, False)
+        ttk.Label(
+            dlg, justify="left", wraplength=460,
+            text=tr("Сервер {0} сейчас запущен. Тип перевода применяется при запуске сервера — "
+                    "чтобы использовать новый тип, сервер нужно перезапустить.").format(title),
+        ).pack(padx=16, pady=(14, 10), anchor="w")
+        row = ttk.Frame(dlg)
+        row.pack(fill="x", padx=16, pady=(0, 14))
+
+        def choose(v):
+            result["ok"] = v
+            dlg.destroy()
+
+        ttk.Button(row, text=tr("Перезапустить"), command=lambda: choose(True)).pack(side="left")
+        ttk.Button(row, text=tr("Отменить"), command=lambda: choose(False)).pack(side="left", padx=(8, 0))
+        dlg.protocol("WM_DELETE_WINDOW", lambda: choose(False))
+        dlg.update_idletasks()
+        dlg.grab_set()
+        self.wait_window(dlg)
+        return result["ok"]
 
     def _refresh_prompt_list(self):
         """Обновляет выпадающий список «Промпт» по файлам *.txt в папке
@@ -1602,7 +1855,9 @@ class App(tk.Tk):
 
         self.prepare_btn.configure(state="disabled")
         self.generate_tl_btn.configure(state="disabled")
+        self.generate_tl_experimental_btn.configure(state="disabled")
         self.update_fonts_btn.configure(state="disabled")
+        self.delete_rpa_btn.configure(state="disabled")
         self.start_btn.configure(state="disabled")
         self.log_text.delete("1.0", "end")
         self.status_var.set(tr("Подготовка игры..."))
@@ -1611,8 +1866,81 @@ class App(tk.Tk):
             target=self._prepare_worker, args=(need_unrpyc, clobber), daemon=True,
         ).start()
 
-    def _prepare_worker(self, need_unrpyc, clobber):
+    def _save_rpa_list(self):
+        """Перед распаковкой запоминает, какие .rpa лежат в игре (файл в корне игры) —
+        по этому списку потом работает «Удалить запакованные .rpa»."""
         try:
+            root = game_patcher.project_root_of(self.game_dir)
+            rpa_tools.save_rpa_list(self.game_dir, root, log=self._log)
+        except Exception as e:
+            self._log(tr("Не удалось сохранить список архивов .rpa: {0}").format(e))
+
+    def _delete_rpa(self):
+        """Удаляет исходные запакованные .rpa (уже распакованные файлы остаются).
+        Удаляются только архивы из сохранённого списка, у которых ВСЕ файлы найдены
+        распакованными в папке игры; частично распакованные — только с отдельного подтверждения."""
+        if not self.game_dir:
+            messagebox.showerror(tr("Ошибка"), tr("Сначала выберите папку игры."))
+            return
+        if self.worker_thread is not None and self.worker_thread.is_alive():
+            messagebox.showinfo(tr("Идёт перевод"),
+                                tr("Пока идёт перевод, архивы удалять нельзя. Дождитесь окончания "
+                                   "или нажмите «Остановить»."))
+            return
+        root = game_patcher.project_root_of(self.game_dir)
+        entries = rpa_tools.load_rpa_list(root)
+        if entries is None:
+            messagebox.showinfo(
+                tr("Удалить запакованные .rpa"),
+                tr("Список исходных архивов не найден ({0} в корне игры). Он создаётся при нажатии "
+                   "«Подготовить игру» — сначала выполните подготовку.").format(rpa_tools.RPA_LIST_FILENAME))
+            return
+        self.status_var.set(tr("Проверяю архивы .rpa..."))
+        self.update_idletasks()
+        try:
+            plan = rpa_tools.plan_rpa_delete(self.game_dir, root, entries)
+        finally:
+            self.status_var.set("")
+        title = tr("Удалить запакованные .rpa")
+        if not plan["ok"] and not plan["partial"]:
+            rpa_tools.remove_list_if_done(root, entries)
+            messagebox.showinfo(title, tr("Удалять нечего: архивов из списка уже нет на диске."))
+            return
+        to_delete = list(plan["ok"])
+        if plan["ok"]:
+            total = sum(sz for _p, sz in plan["ok"])
+            if not messagebox.askyesno(
+                title,
+                tr("Будет удалено архивов .rpa: {0} (освободится около {1}).\n\nУже распакованные "
+                   "файлы остаются на месте. Перед удалением убедитесь, что в журнале подготовки "
+                   "не было ошибок распаковки. Продолжить?").format(
+                       len(plan["ok"]), setup_wizard.sc.format_size(total))):
+                return
+        if plan["partial"]:
+            names = "\n".join("• {0}".format(os.path.basename(p)) for p, _s, _n in plan["partial"][:15])
+            if messagebox.askyesno(
+                title,
+                tr("У архивов ({0}) не все файлы найдены распакованными в папке игры (распаковка "
+                   "не удалась, неполная или файлы потом удалили):\n{1}\n\nУдаление такого архива "
+                   "может необратимо повредить игру. Удалить и их тоже?").format(
+                       len(plan["partial"]), names),
+                default="no",
+            ):
+                to_delete += [(p, s) for p, s, _n in plan["partial"]]
+        if not to_delete:
+            return
+        count, freed = rpa_tools.delete_files(to_delete, log=self._log)
+        rpa_tools.remove_list_if_done(root, entries)
+        self._log(tr("Удалено архивов .rpa: {0}, освобождено: {1}.").format(
+            count, setup_wizard.sc.format_size(freed)))
+        if plan["partial"] and len(to_delete) == len(plan["ok"]):
+            self._log(tr("Архивы с неполной распаковкой оставлены: {0}.").format(len(plan["partial"])))
+
+    def _prepare_worker(self, need_unrpyc, clobber):
+        self._announce_long_operation()
+        try:
+            self._save_rpa_list()
+            self._log_gap()
             self._log(tr("Ищу и распаковываю архивы .rpa..."))
             n_archives, n_files = rpa_tools.extract_all(self.game_dir, log=self._log)
             if n_archives:
@@ -1621,9 +1949,11 @@ class App(tk.Tk):
                     .format(n_archives, n_files)
                 )
 
+            self._log_gap()
             if need_unrpyc:
                 unrpyc_manager.download(self.tools_dir, log=self._log)
 
+            self._log_gap()
             self._log(tr("Раскомпилирую .rpyc в читаемый .rpy (unrpyc)..."))
             result = unrpyc_manager.decompile_all(
                 self.game_dir, self.tools_dir, log=self._log, clobber=clobber,
@@ -1668,6 +1998,15 @@ class App(tk.Tk):
                     "нестандартных .rpyc).")
                     .format(real_missing)
                 )
+            # Профилактика: unrpyc на Windows пишет файлы с переносами CRLF, а Ren'Py 7 не склеивает
+            # строки, если после «\\» стоит CRLF (длинные кортежи ломали создание файлов перевода).
+            root_dir = game_patcher.project_root_of(self.game_dir)
+            n_crlf = rpy_autofix.normalize_tree(
+                self.game_dir,
+                backup=lambda paths: game_patcher.backup_files(root_dir, paths, log=self._log) is not None,
+                log=self._log)
+            if n_crlf:
+                self._log(tr("Исправлено файлов .rpy с переносами CRLF после «\\»: {0}.").format(n_crlf))
             self._log("")
             ren_conflicts = unrpyc_manager.find_and_remove_ren_py_conflicts(
                 self.game_dir, log=self._log
@@ -1682,7 +2021,7 @@ class App(tk.Tk):
             self._log(
                 tr("Готово. Теперь можно сгенерировать файлы перевода: "
                 "кнопкой «Сгенерировать файлы перевода» выше (нужен Ren'Py SDK в "
-                "папке «RenPy SDK» рядом с программой), либо вручную через меню "
+                "папке «tools\\RenPy SDK» рядом с программой), либо вручную через меню "
                 "разработчика в игре.")
             )
         except (rpa_tools.RpaError, unrpyc_manager.UnrpycError) as e:
@@ -1730,6 +2069,9 @@ class App(tk.Tk):
             for key, var in self._settings_vars().items():
                 self.settings[key] = var.get()
             self.settings["project_path"] = self.project_path.get().strip()
+            # Сохраняем текущие размеры главного окна.
+            self.settings["window_width"] = self.winfo_width()
+            self.settings["window_height"] = self.winfo_height()
             # То, что на экране зависит от языка интерфейса, хранится кодами/именами
             # файлов, а не показываемым текстом.
             self.settings["ui_language"] = i18n.get_language()
@@ -1741,6 +2083,7 @@ class App(tk.Tk):
                 core.NO_MARKER_LABEL if marker in ("", tr(core.NO_MARKER_LABEL), core.NO_MARKER_LABEL)
                 else marker)
             self.settings["prompt_file"] = prompts.file_for_label(self.prompt_var.get()) or ""
+            self.settings["translation_mode"] = self._mode_code()
             for old in ("engine", "src_lang", "dest_lang", "prompt_label"):
                 self.settings.pop(old, None)
             self.settings.pop("lang_folder", None)   # теперь определяется «Кодом перевода»
@@ -1796,6 +2139,7 @@ class App(tk.Tk):
             marker = str(marker)
             self.marker_var.set(
                 tr(core.NO_MARKER_LABEL) if marker in ("", core.NO_MARKER_LABEL) else marker)
+        self.mode_var.set(mode_display(st.get("translation_mode", gemma_launcher.DEFAULT_MODE)))
         self._refresh_prompt_list()
         prompt_file = st.get("prompt_file")
         if prompt_file:
@@ -1834,6 +2178,23 @@ class App(tk.Tk):
                    "окончания или отмените установку."))
             self.ui_lang_var.set(self._ui_lang_name(i18n.get_language()))
             return
+        if self._editor_open():
+            messagebox.showinfo(
+                tr("Редактор переводов"),
+                tr("Язык интерфейса нельзя сменить, пока открыт «Редактор переводов» — "
+                   "несохранённые правки пропали бы. Закройте редактор (при закрытии "
+                   "он предложит применить правки) и повторите."))
+            self.ui_lang_var.set(self._ui_lang_name(i18n.get_language()))
+            return
+        # Мастер установки (не занятый установкой) закрываем явно: окно перестраивается,
+        # а мастер остался бы на старом языке. Окно результата проверки переводчика
+        # не трогаем (см. _rebuild_ui).
+        w = getattr(self, "_wizard", None)
+        try:
+            if w is not None and w.winfo_exists():
+                w._on_close()
+        except Exception:
+            pass
         state = self._capture_ui_state()
         i18n.set_language(code)
         self._rebuild_ui(state)
@@ -1848,6 +2209,7 @@ class App(tk.Tk):
             "dest": lang_code(self.dest_lang_var.get(), "ru"),
             "marker": self.marker_var.get().strip(),
             "prompt_file": prompts.file_for_label(self.prompt_var.get()),
+            "mode": self._mode_code(),
             "batch_items": self.batch_items_var.get(),
             "batch_delay": self.batch_delay_var.get(),
             "log": self.log_text.get("1.0", "end-1c"),
@@ -1862,6 +2224,8 @@ class App(tk.Tk):
         if state is None:
             state = self._capture_ui_state()
         for child in list(self.winfo_children()):
+            if isinstance(child, tk.Toplevel):
+                continue      # отдельные окна (результат проверки и т.п.) не уничтожаем
             child.destroy()
         self.ui_lang_var.set(self._ui_lang_name(i18n.get_language()))
         self._build_ui()
@@ -1871,6 +2235,7 @@ class App(tk.Tk):
         self.marker_var.set(tr(core.NO_MARKER_LABEL) if state["marker_default"] else state["marker"])
         self.batch_items_var.set(state["batch_items"])
         self.batch_delay_var.set(state["batch_delay"])
+        self.mode_var.set(mode_display(state["mode"]))
         self._refresh_prompt_list()
         if state["prompt_file"]:
             for label, name in prompts.list_prompts():
@@ -2144,19 +2509,27 @@ class App(tk.Tk):
             self.renpy_info_var.set("")
             return
         version, _source = renpy_sdk.detect_game_version(path)
+        if self.use_latest_sdk_var.get():
+            installed = renpy_sdk.installed_sdks(self.script_dir)
+            if installed:
+                head = (tr("Версия Ren'Py игры: {0}").format(".".join(str(n) for n in version))
+                        if version else tr("Версия Ren'Py игры: не определена"))
+                self.renpy_info_var.set(
+                    head + tr("  →  SDK: {0} (последний установленный)").format(installed[-1]["name"]))
+                return
         if not version:
             self.renpy_info_var.set(
                 tr("Версия Ren'Py игры: не определена (при генерации файлов "
                 "перевода SDK нужно будет выбрать вручную).")
             )
             return
-        installed = renpy_sdk.list_installed_sdks(renpy_sdk.sdk_base_dir(self.script_dir))
+        installed = renpy_sdk.installed_sdks(self.script_dir)
         sdk = renpy_sdk.pick_sdk(installed, version[0])
         text = tr("Версия Ren'Py игры: {0}").format(".".join(str(n) for n in version))
         if sdk:
             text += "  →  SDK: {0}".format(sdk["name"])
         else:
-            text += tr("  →  подходящего SDK нет в папке «{0}»").format(renpy_sdk.SDK_BASE_FOLDER_NAME)
+            text += tr("  →  подходящего SDK нет в папке «{0}»").format(renpy_sdk.SDK_BASE_RELATIVE)
         self.renpy_info_var.set(text)
 
     def _resolve_sdk_dir(self):
@@ -2166,7 +2539,7 @@ class App(tk.Tk):
         (папка_SDK, строка_для_журнала) либо (None, None) — тогда
         генерацию нужно отменить (сообщение пользователю уже показано)."""
         base = renpy_sdk.sdk_base_dir(self.script_dir)
-        installed = renpy_sdk.list_installed_sdks(base)
+        installed = renpy_sdk.installed_sdks(self.script_dir)
         if not installed:
             messagebox.showerror(
                 tr("Не найден Ren'Py SDK"),
@@ -2175,6 +2548,12 @@ class App(tk.Tk):
                 "{0}\\renpy-7.8.7-sdk").format(base),
             )
             return None, None
+
+        if self.use_latest_sdk_var.get():
+            latest = installed[-1]          # installed_sdks() отсортирован по возрастанию версии
+            return latest["path"], tr(
+                "Включено «Использовать последний SDK» — использую самый новый из установленных: {0}."
+            ).format(latest["name"])
 
         version, source = renpy_sdk.detect_game_version(self.project_path.get())
         if version:
@@ -2188,7 +2567,7 @@ class App(tk.Tk):
             reason = (
                 tr("Игра сделана на Ren'Py {0}, но в папке «{1}» нет подходящего "
                 "SDK (нужен SDK версии {2}).").format(
-                    ver_text, renpy_sdk.SDK_BASE_FOLDER_NAME,
+                    ver_text, renpy_sdk.SDK_BASE_RELATIVE,
                     str(version[0]))
             )
         else:
@@ -2229,6 +2608,279 @@ class App(tk.Tk):
         self.wait_window(dlg)
         return result["sdk"]
 
+    def _generate_tl_files_experimental(self):
+        """Создаёт НОВУЮ языковую папку встроенным генератором (без Ren'Py SDK). Строже, чем
+        кнопка SDK: существующую папку перевода не трогает и не дополняет — генератор
+        экспериментальный, а сохранность уже переведённых файлов важнее."""
+        if not self.game_dir:
+            messagebox.showerror(tr("Ошибка"), tr("Сначала выберите папку игры."))
+            return
+        renpy_lang = self.lang_code_var.get().strip()
+        if not renpy_lang:
+            messagebox.showerror(
+                tr("Нужен код перевода"),
+                tr("Выберите «Язык перевода» — по нему программа определяет код "
+                   "перевода (название папки, которую создаст Ren'Py SDK внутри game/tl/)."),
+            )
+            return
+        target_dir = os.path.join(self.game_dir, "tl", renpy_lang)
+        if os.path.lexists(target_dir):
+            messagebox.showerror(
+                tr("Папка перевода уже существует"),
+                tr("Экспериментальный генератор создаёт только новую папку языка, "
+                   "чтобы не затронуть существующий перевод. Выберите другой язык "
+                   "либо используйте обычную кнопку SDK."),
+            )
+            return
+        self.prepare_btn.configure(state="disabled")
+        self.generate_tl_btn.configure(state="disabled")
+        self.generate_tl_experimental_btn.configure(state="disabled")
+        self.update_fonts_btn.configure(state="disabled")
+        self.delete_rpa_btn.configure(state="disabled")
+        self.start_btn.configure(state="disabled")
+        self.log_text.delete("1.0", "end")
+        self.status_var.set(tr("Экспериментально создаю файлы перевода без SDK..."))
+        threading.Thread(
+            target=self._generate_tl_experimental_worker,
+            args=(self.game_dir, renpy_lang, target_dir,
+                  game_patcher.project_root_of(self.game_dir)),
+            daemon=True,
+        ).start()
+
+    def _generate_tl_experimental_worker(self, game_dir, renpy_lang, target_dir, project_dir):
+        self._announce_long_operation()
+        try:
+            self._experimental_generate_core(game_dir, renpy_lang, target_dir, project_dir)
+        finally:
+            self.log_queue.put("__GENERATE_TL_DONE__")
+
+    def _experimental_generate_core(self, game_dir, renpy_lang, target_dir, project_dir):
+        """Результат генератора сначала собирается во временной папке рядом с game и только
+        потом переносится целиком: пока разбор всего дерева не завершился успешно, в game
+        ничего не пишется. Повторная проверка защищает от папки, появившейся за время работы.
+        Уже существующая папка языка допускается только без файлов .rpy (например, там лежит
+        один файл имён персонажей): тогда результат переносится в неё."""
+        try:
+            self._log(tr("Запускаю экспериментальный внутренний генератор "
+                         "(язык: {0})...").format(renpy_lang))
+            # Временная папка рядом с game — на том же томе, что и game/tl: перенос на Windows
+            # это переименование, а не медленное копирование с возможной недокопированной папкой.
+            with tempfile.TemporaryDirectory(
+                prefix="universal_renpy_tl_", dir=os.path.dirname(os.path.abspath(game_dir)),
+            ) as temp_root:
+                staged_dir = os.path.join(temp_root, "generated")
+                report = renpy_tl_generator.generate(game_dir, renpy_lang, staged_dir)
+                if os.path.lexists(target_dir):
+                    if not os.path.isdir(target_dir) or project.find_rpy_files(target_dir):
+                        raise FileExistsError(
+                            tr("Папка перевода уже появилась во время генерации: {0}").format(target_dir)
+                        )
+                    for name in os.listdir(staged_dir):
+                        dst = os.path.join(target_dir, name)
+                        if os.path.lexists(dst):
+                            raise FileExistsError(
+                                tr("Папка перевода уже появилась во время генерации: {0}").format(dst)
+                            )
+                        shutil.move(os.path.join(staged_dir, name), dst)
+                else:
+                    os.makedirs(os.path.dirname(os.path.abspath(target_dir)), exist_ok=True)
+                    shutil.move(staged_dir, target_dir)
+
+            self._log("")
+            self._log(
+                tr("Готово без SDK: файлов — {0}, диалогов — {1}, строк интерфейса — {2}.")
+                .format(len(report.files), report.dialogue_count, report.string_count)
+            )
+            if report.warnings:
+                # Почти все такие предупреждения — пути к ресурсам или данные Python, которые
+                # сознательно не считаются текстом для перевода; построчный список на больших
+                # играх занимает сотни строк и делает успешный запуск похожим на сбой.
+                self._log(
+                    tr("  Диагностика: в {0} файлах есть нераспознанные строки "
+                       "с кавычками. Они не были добавлены в перевод; обычно это "
+                       "пути к ресурсам или программный код.").format(len(report.warnings))
+                )
+            self._extract_character_names_step(project_dir, renpy_lang)
+        except Exception as e:
+            self._log(tr("Экспериментальный генератор не создал файлы: {0}").format(e))
+
+    # ------------------------------------------------------------------
+    # SDK ничего не создал (игра с проверкой клиента магазина): два запасных способа
+    # ------------------------------------------------------------------
+    def _handle_silent_sdk_failure(self, project_dir, renpy_lang):
+        self._log("")
+        self._log(tr("Возможно, у игры есть защита: она завершает работу, если запущена не из клиента "
+                     "магазина, и SDK не доходит до создания перевода."))
+        choice = self._call_in_main(self._ask_protected_game_choice)
+        game_dir = project.find_game_dir(project_dir)
+        if choice == "experimental" and game_dir:
+            self._log_gap()
+            self._experimental_generate_core(
+                game_dir, renpy_lang, os.path.join(game_dir, "tl", renpy_lang), project_dir)
+        elif choice == "engine" and game_dir:
+            self._log_gap()
+            self._generate_via_game_engine(project_dir, renpy_lang)
+        else:
+            self._log(tr("Создание файлов перевода отменено."))
+
+    def _ask_protected_game_choice(self):
+        """Окно выбора (главный поток). Возвращает "experimental", "engine" или None."""
+        result = {"v": None}
+        dlg = tk.Toplevel(self)
+        dlg.title(tr("Файлы перевода не созданы"))
+        dlg.transient(self)
+        dlg.resizable(False, False)
+        ttk.Label(
+            dlg, justify="left", wraplength=540,
+            text=tr("Ren'Py SDK завершился без ошибок, но файлы перевода не создал. Скорее всего, у игры "
+                    "есть защита: она завершает работу, если запущена не из клиента магазина (Steam и "
+                    "т. п.), поэтому SDK не доходит до создания перевода. Бывают и другие причины "
+                    "(например, SDK 7 без WMIC на новых Windows).\n\nВыберите способ создать файлы перевода:"),
+        ).pack(padx=16, pady=(14, 10), anchor="w")
+
+        def pick(v):
+            result["v"] = v
+            dlg.destroy()
+
+        ttk.Button(dlg, text=tr("Экспериментальный генератор"),
+                   command=lambda: pick("experimental")).pack(fill="x", padx=16, pady=(4, 0))
+        ttk.Label(dlg, justify="left", wraplength=540, foreground="#555555",
+                  text=tr("Читает .rpy и игру не запускает. Результат проверен меньше, чем у SDK.")
+                  ).pack(padx=16, pady=(2, 8), anchor="w")
+        ttk.Button(dlg, text=tr("Через движок игры (программа запустит игру) - Рекомендуется"),
+                   command=lambda: pick("engine")).pack(fill="x", padx=16, pady=(4, 0))
+        ttk.Label(dlg, justify="left", wraplength=540, foreground="#555555",
+                  text=tr("Программа временно добавит скрипт в папку игры и запустит игру (для Steam — через "
+                          "клиент Steam, он должен быть запущен). Игра сама создаст файлы перевода и закроется, "
+                          "окно игры может не появиться. Временные файлы программа удалит.")
+                  ).pack(padx=16, pady=(2, 8), anchor="w")
+        ttk.Button(dlg, text=tr("Отмена"), command=dlg.destroy).pack(fill="x", padx=16, pady=(4, 14))
+        dlg.protocol("WM_DELETE_WINDOW", dlg.destroy)
+        dlg.update_idletasks()
+        dlg.grab_set()
+        self.wait_window(dlg)
+        return result["v"]
+
+    def _open_wait_window(self, text):
+        """Окно ожидания (главный поток). Возвращает (окно, событие «Отмена»)."""
+        cancel = threading.Event()
+        dlg = tk.Toplevel(self)
+        dlg.title(tr("Создание файлов перевода через игру"))
+        dlg.transient(self)
+        dlg.resizable(False, False)
+        ttk.Label(dlg, justify="left", wraplength=520, text=text).pack(padx=16, pady=(14, 10), anchor="w")
+        ttk.Button(dlg, text=tr("Отмена"), command=cancel.set).pack(padx=16, pady=(0, 14))
+        dlg.protocol("WM_DELETE_WINDOW", cancel.set)
+        return dlg, cancel
+
+    def _close_window(self, dlg):
+        try:
+            dlg.destroy()
+        except Exception:
+            pass
+
+    def _launch_game_for_generation(self, project_dir):
+        """Пытается запустить игру. Возвращает (процесс | None, сообщение | None); сообщение None —
+        автоматически запустить не удалось, игру нужно запустить вручную."""
+        appid = engine_tl.find_steam_appid(project_dir)
+        if appid and hasattr(os, "startfile"):
+            try:
+                os.startfile("steam://rungameid/{0}".format(appid))
+                return None, tr("Запускаю игру через Steam (AppID {0}).").format(appid)
+            except OSError as e:
+                self._log(tr("Не удалось запустить игру через Steam: {0}").format(e))
+        exe = engine_tl.find_game_exe(project_dir)
+        if exe:
+            try:
+                proc = subprocess.Popen([exe], cwd=os.path.dirname(exe))
+                return proc, tr("Запускаю игру: {0}.").format(os.path.basename(exe))
+            except OSError as e:
+                self._log(tr("Не удалось запустить {0}: {1}").format(os.path.basename(exe), e))
+        return None, None
+
+    def _generate_via_game_engine(self, project_dir, renpy_lang):
+        """Файлы перевода создаёт движок самой игры (см. engine_tl.py): временный скрипт, запуск игры,
+        ожидание файла-отметки, удаление временных файлов."""
+        game_dir = project.find_game_dir(project_dir)
+        tl_dir = os.path.join(game_dir, "tl", renpy_lang)
+        self._log(tr("Запускаю создание файлов перевода через движок игры (язык: {0})...").format(renpy_lang))
+        try:
+            engine_tl.write_script(game_dir, renpy_lang)
+        except (OSError, ValueError) as e:
+            self._log(tr("Не удалось записать временный скрипт: {0}").format(e))
+            return
+        self._log(tr("В папку игры добавлен временный скрипт {0}; после работы он будет удалён.")
+                  .format(engine_tl.NAME + ".rpy"))
+        try:
+            proc, launch_msg = self._launch_game_for_generation(project_dir)
+            if launch_msg:
+                self._log(launch_msg)
+            else:
+                self._log(tr("Автоматически запустить игру не удалось — запустите её вручную из клиента "
+                             "магазина (Steam, Epic Games, GOG и т. д.). Игра закроется сама."))
+            window_text = (
+                tr("Идёт создание файлов перевода движком игры.") + "\n\n"
+                + (launch_msg or tr("Запустите игру вручную из клиента магазина (Steam, Epic Games, GOG и т. д.)."))
+                + "\n\n"
+                + tr("Окно игры может не появиться: игра закроется сама, как только файлы будут созданы "
+                     "(обычно от нескольких секунд до пары минут, у больших игр дольше). Если игра не "
+                     "запустилась, запустите её вручную. Временные файлы программа удалит сама."))
+            dlg, cancel = self._call_in_main(lambda: self._open_wait_window(window_text))
+            outcome = None
+            exited_at = None
+            deadline = time.monotonic() + engine_tl.TIMEOUT_SECONDS
+            done_path = engine_tl.paths(game_dir)[".done"]
+            try:
+                while True:
+                    if os.path.isfile(done_path):
+                        outcome = "done"
+                        break
+                    if cancel.is_set():
+                        outcome = "cancel"
+                        break
+                    if time.monotonic() > deadline:
+                        outcome = "timeout"
+                        break
+                    if proc is not None and proc.poll() is not None:
+                        # Запущенный файл мог лишь стартовать игру и завершиться — даём ещё 2 минуты.
+                        if exited_at is None:
+                            exited_at = time.monotonic()
+                        elif time.monotonic() - exited_at > 120:
+                            outcome = "exited"
+                            break
+                    time.sleep(1)
+            finally:
+                self._call_in_main(lambda: self._close_window(dlg))
+
+            status = engine_tl.read_text(done_path).strip()
+            game_log = engine_tl.read_text(engine_tl.paths(game_dir)[".log"]).strip()
+        finally:
+            engine_tl.cleanup(game_dir)
+        self._log(tr("Временные файлы удалены."))
+
+        self._log("")
+        files = project.find_rpy_files(tl_dir) if os.path.isdir(tl_dir) else []
+        if outcome == "done" and status == "ok" and files:
+            self._log(tr("Готово. Файлы перевода созданы движком игры (файлов: {0}).").format(len(files)))
+            self._extract_character_names_step(project_dir, renpy_lang)
+            return
+        if outcome == "cancel":
+            self._log(tr("Ожидание отменено, временные файлы удалены."))
+        elif outcome == "timeout":
+            self._log(tr("Результата не дождался за {0} мин — временные файлы удалены.")
+                      .format(engine_tl.TIMEOUT_SECONDS // 60))
+        elif outcome == "exited":
+            self._log(tr("Игра завершилась, а файлы перевода не появились. Возможно, игра не запускается "
+                         "без клиента магазина (он должен быть запущен) или у неё есть другая защита."))
+        else:
+            self._log(tr("Игра отработала, но файлы перевода не созданы (результат: {0}).").format(status or "?"))
+        if game_log:
+            self._log(tr("Сообщения скрипта в игре:"))
+            for line in game_log.splitlines()[-25:]:
+                self._log("  " + line)
+        self._log(tr("Можно попробовать экспериментальный генератор: нажмите «Сгенерировать файлы перевода» ещё раз "
+                     "и выберите его."))
+
     def _generate_tl_files(self):
         if not self.game_dir:
             messagebox.showerror(tr("Ошибка"), tr("Сначала выберите папку игры."))
@@ -2249,33 +2901,46 @@ class App(tk.Tk):
 
         self.prepare_btn.configure(state="disabled")
         self.generate_tl_btn.configure(state="disabled")
+        self.generate_tl_experimental_btn.configure(state="disabled")
         self.update_fonts_btn.configure(state="disabled")
+        self.delete_rpa_btn.configure(state="disabled")
         self.start_btn.configure(state="disabled")
         self.log_text.delete("1.0", "end")
         self.status_var.set(tr("Генерирую файлы перевода через Ren'Py SDK..."))
         self._log(sdk_info)
+        # SDK ждёт папку, СОДЕРЖАЩУЮ game. Если пользователь выбрал саму game,
+        # берём её родителя (иначе SDK не найдёт игру, а пути ошибок вида
+        # "game/x.rpy" в автоисправлении склеились бы с уже имеющимся "game").
+        project_dir = game_patcher.project_root_of(self.game_dir)
         threading.Thread(
             target=self._generate_tl_worker,
-            args=(sdk_dir, renpy_lang, self.project_path.get()), daemon=True,
+            args=(sdk_dir, renpy_lang, project_dir), daemon=True,
         ).start()
 
     def _generate_tl_worker(self, sdk_dir, renpy_lang, project_dir):
+        self._announce_long_operation()
         try:
+            # Файлы, отодвинутые в карантин при прошлом (прерванном) запуске, возвращаем на место.
+            self._restore_quarantine_leftovers(project_dir)
             self._log(
                 tr("Запускаю Ren'Py SDK для генерации файлов перевода "
                 "(язык: {0})...").format(renpy_lang)
             )
+            self._log_gap()
             result = self._run_generate_translations_once(project_dir, sdk_dir, renpy_lang)
             if result.ok:
                 self._log("")
                 self._log(tr("Готово. Языковая папка создана."))
                 self._extract_character_names_step(project_dir, renpy_lang)
                 return
-
+            if result.silent:
+                self._handle_silent_sdk_failure(project_dir, renpy_lang)
+                return
             # --- Попытка №1 провалилась — ищем в выводе SDK конкретные
             # места ошибок (файл + номер строки) и точечно чиним только
             # их, не трогая остальной файл (см. rpy_autofix.py про то,
-            # почему НЕ сканируем файлы целиком). ------------------------
+            # почему НЕ сканируем файлы целиком). Перед правкой каждого
+            # файла его первоначальный вид кладётся в резервный архив. ---
             locations_1 = rpy_autofix.parse_renpy_error_locations(result.output_lines)
             if not locations_1:
                 self._log("")
@@ -2304,11 +2969,11 @@ class App(tk.Tk):
 
             # --- Попытка №2 тоже провалилась. Если ошибка осталась
             # ровно на тех же местах (файл+строка), что и в попытке 1 —
-            # значит, точечная правка её не решила (или строка не
-            # подошла ни под одно правило) — такие строки удаляем
-            # целиком, чтобы SDK мог продолжить работу дальше. Новые
-            # места, которых не было в попытке 1, не трогаем — их могло
-            # заслонять более раннее место ошибки в том же файле. -------
+            # значит, точечная правка её не решила — такие строки удаляем
+            # (кроме строк внутри цепочек продолжения через "\": их удаление
+            # склеило бы соседние операторы). Новые места, которых не было
+            # в попытке 1, не трогаем — их могло заслонять более раннее
+            # место ошибки в том же файле. -------------------------------
             locations_2 = rpy_autofix.parse_renpy_error_locations(result2.output_lines)
             keys_1 = {(loc["file"], loc["line"]) for loc in locations_1}
             keys_2 = {(loc["file"], loc["line"]) for loc in locations_2}
@@ -2331,11 +2996,59 @@ class App(tk.Tk):
                 )
 
             self._log("")
-            self._log(tr("Финальная попытка сгенерировать файлы перевода (попытка 3)..."))
+            self._log(tr("Ещё одна попытка сгенерировать файлы перевода (попытка 3)..."))
             result3 = self._run_generate_translations_once(project_dir, sdk_dir, renpy_lang)
             self._log("")
             if result3.ok:
                 self._log(tr("Готово. Языковая папка создана (после удаления неисправимых строк)."))
+                self._extract_character_names_step(project_dir, renpy_lang)
+                return
+
+            # --- Последняя мера: файлы, в которых ошибки остались, на время
+            # отодвигаются в карантин, SDK запускается без них, затем файлы
+            # возвращаются на место в первоначальном виде. ----------------
+            locations_3 = rpy_autofix.parse_renpy_error_locations(result3.output_lines)
+            bad_files = sorted({loc["file"] for loc in locations_3})
+            if not bad_files:
+                self._log(
+                    tr("Не удалось сгенерировать файлы перевода даже после "
+                    "автоисправлений — смотрите сообщения об ошибках выше, "
+                    "оставшиеся места придётся поправить вручную.")
+                )
+                return
+            self._log(
+tr("Исправить ошибки в файлах не удалось: {0}. Последняя мера: убираю эти файлы "
+                   "(вместе с их .rpyc) из папки игры на время создания файлов перевода, верну "
+                   "их на место в первоначальном виде, а для их строк файлы перевода создаст "
+                   "встроенный экспериментальный генератор.").format(", ".join(bad_files))
+            )
+            moved = rpy_quarantine.quarantine(project_dir, bad_files, log=self._log)
+            moved = [m for m in moved if not m.lower().endswith(".rpyc")] or moved
+            if not moved:
+                self._log(tr("Не удалось убрать файлы — оставшиеся места придётся поправить вручную."))
+                return
+            try:
+                self._log(tr("Генерация файлов перевода без этих файлов (попытка 4)..."))
+                result4 = self._run_generate_translations_once(project_dir, sdk_dir, renpy_lang)
+            finally:
+                restored = rpy_quarantine.restore_all(project_dir, log=self._log)
+                self._log(tr("Файлы возвращены на место: {0}.").format(len(restored)))
+            self._log("")
+            if result4.ok:
+                still_missing = self._translate_quarantined_experimental(project_dir, renpy_lang, moved)
+                if still_missing:
+                    self._log(
+                        tr("Готово. Языковая папка создана БЕЗ файлов: {0} — их строки не попали "
+                           "в перевод и останутся на языке оригинала. Сами файлы лежат на своих "
+                           "местах как были; если игра из-за них не запускается, удалите такой "
+                           ".rpy (рядом остаётся исходный .rpyc).").format(", ".join(still_missing))
+                    )
+                else:
+                    self._log(
+                        tr("Готово. Языковая папка создана; файлы, которые SDK не смог прочитать ({0}), "
+                           "обработаны встроенным экспериментальным генератором — его результат "
+                           "проверен меньше, чем результат SDK.").format(", ".join(moved))
+                    )
                 self._extract_character_names_step(project_dir, renpy_lang)
             else:
                 self._log(
@@ -2345,8 +3058,62 @@ class App(tk.Tk):
                 )
         except Exception as e:
             self._log(tr("Неожиданная ошибка при запуске Ren'Py SDK: {0}").format(e))
+            try:
+                rpy_quarantine.restore_all(project_dir, log=self._log)
+            except Exception:
+                pass
         finally:
             self.log_queue.put("__GENERATE_TL_DONE__")
+
+    def _translate_quarantined_experimental(self, project_dir, renpy_lang, moved):
+        """После SDK: файлы, которые он не смог прочитать (они уже вернулись на место), по одному
+        прогоняются через экспериментальный генератор, чтобы их строки не потерялись.
+        Возвращает список файлов (пути от корня игры), для которых файл перевода не создан."""
+        game_dir = project.find_game_dir(project_dir)
+        if not game_dir:
+            return list(moved)
+        game_root = os.path.realpath(game_dir)
+        rels = {}
+        for rel in moved:
+            full = os.path.join(project_dir, *rel.split("/"))
+            rels[os.path.relpath(full, game_dir).replace(os.sep, "/")] = rel
+        self._log_gap()
+        self._log(tr("Файлы, которые SDK не смог прочитать, обрабатываю встроенным "
+                     "экспериментальным генератором: {0}.").format(", ".join(moved)))
+
+        def rel_of(path):
+            try:
+                return os.path.relpath(os.path.realpath(str(path)), game_root).replace(os.sep, "/")
+            except ValueError:
+                return str(path)
+
+        try:
+            report = renpy_tl_generator.generate_for_files(
+                game_dir, renpy_lang, list(rels), os.path.join(game_dir, "tl", renpy_lang))
+        except Exception as e:
+            self._log(tr("Экспериментальный генератор не смог обработать эти файлы: {0}").format(e))
+            return list(moved)
+        for item in report.files:
+            self._log(tr("  {0}: диалогов — {1}, строк интерфейса — {2}.").format(
+                rel_of(item.source), item.dialogues, item.strings))
+        failed = []
+        for src in report.skipped_sources:
+            key = rel_of(src)
+            failed.append(rels.get(key, key))
+            self._log(tr("  {0}: экспериментальный генератор не создал файл.").format(key))
+        for warning in report.warnings:
+            self._log("  " + warning)
+        return failed
+
+    def _restore_quarantine_leftovers(self, project_dir):
+        """Возвращает на место файлы, оставшиеся в карантине (программу закрыли посреди работы)."""
+        try:
+            if rpy_quarantine.has_leftover(project_dir):
+                restored = rpy_quarantine.restore_all(project_dir, log=self._log)
+                self._log(tr("Файлы, оставшиеся в карантине с прошлого запуска, возвращены на место: {0}.")
+                          .format(len(restored)))
+        except Exception as e:
+            self._log(tr("Не удалось вернуть файлы из карантина: {0}").format(e))
 
     def _extract_character_names_step(self, project_dir, renpy_lang):
         """Собирает определения персонажей (define ... = Character(...))
@@ -2372,53 +3139,131 @@ class App(tk.Tk):
         except Exception as e:
             self._log(tr("  ОШИБКА при сборе имён персонажей: {0}").format(e))
 
-    def _run_generate_translations_once(self, project_dir, sdk_dir, renpy_lang):
-        """Один запуск renpy_sdk.generate_translations(). Не бросает
-        исключение наружу — возвращает объект с .ok/.output_lines, чтобы
-        вызывающий код (_generate_tl_worker) мог организовать повторные
-        попытки. Само сообщение об ошибке (если есть) всегда попадает в
-        журнал здесь же, независимо от того, будет ли повтор."""
+    # ------------------------------------------------------------------
+    # Запуск SDK
+    # ------------------------------------------------------------------
+    def _wmic_compat_dir(self):
+        """Встроенный read-only адаптер WMIC для дочернего процесса Ren'Py SDK."""
+        d = os.path.join(self.script_dir, "tools", "wmic-compat")
+        return d if os.path.isfile(os.path.join(d, "wmic.cmd")) else None
+
+    def _open_save_editor(self):
+        if not self.game_dir:
+            messagebox.showerror(tr("Ошибка"), tr("Сначала выберите папку игры."), parent=self)
+            return
+        renpy_save_gui.open_save_picker(self, self.game_dir)
+
+    def _call_in_main(self, fn):
+        """Выполняет fn() в главном потоке (окна Tkinter из рабочего потока открывать нельзя)
+        и возвращает результат."""
+        done = threading.Event()
+        holder = {}
+        self.log_queue.put(("__CALL__", fn, done, holder))
+        done.wait()
+        if "e" in holder:
+            raise holder["e"]
+        return holder.get("v")
+
+    def _run_sdk_raw(self, project_dir, sdk_dir, renpy_lang):
+        extra = self._wmic_compat_dir()
+        if extra and not getattr(self, "_wmic_compat_logged", False):
+            self._wmic_compat_logged = True
+            self._log(tr("Адаптер совместимости WMIC добавлен в PATH процесса Ren'Py SDK: {0}.")
+                      .format(extra))
+        self._log_gap()
         try:
-            renpy_sdk.generate_translations(project_dir, sdk_dir, renpy_lang, log=self._log)
-            return _GenerateResult(True, [])
+            renpy_sdk.generate_translations(project_dir, sdk_dir, renpy_lang, log=self._log,
+                                            extra_path=extra)
         except renpy_sdk.RenpySdkError as e:
             self._log(tr("ОШИБКА: {0}").format(e))
             return _GenerateResult(False, e.output_lines)
+        # SDK мог завершиться без ошибки, но ничего не создать — проверяем сами.
+        game_dir = project.find_game_dir(project_dir) or os.path.join(project_dir, "game")
+        tl_dir = os.path.join(game_dir, "tl", renpy_lang)
+        if not os.path.isdir(tl_dir):
+            self._log(tr("Ren'Py SDK завершился без ошибки, но папка перевода не создана: {0}")
+                      .format(tl_dir))
+            return _GenerateResult(False, [], silent=True)
+        if not project.find_rpy_files(tl_dir):
+            self._log(tr("Ren'Py SDK завершился без ошибки, но в папке перевода нет файлов .rpy: {0}")
+                      .format(tl_dir))
+            return _GenerateResult(False, [], silent=True)
+        return _GenerateResult(True, [])
+
+    def _run_generate_translations_once(self, project_dir, sdk_dir, renpy_lang):
+        """Один запуск Ren'Py SDK. Не бросает исключение наружу — возвращает объект
+        с .ok/.output_lines, чтобы вызывающий код (_generate_tl_worker) мог организовать
+        повторные попытки. Сообщение об ошибке (если есть) всегда попадает в журнал здесь же."""
+        return self._run_sdk_raw(project_dir, sdk_dir, renpy_lang)
+
+    def _backup_ok(self, project_dir, path):
+        """Первоначальный вид файла — в резервный архив в корне игры (до первой правки).
+        False — копию сделать не удалось (тогда файл править нельзя)."""
+        return game_patcher.backup_files(project_dir, [path], log=self._log) is not None
 
     def _apply_targeted_fixes(self, project_dir, locations):
-        """Пытается починить каждое место из locations (список dict с
-        'file'/'line'/'message') по отдельности, читая и перезаписывая
-        только тот .rpy файл, где оно находится. Каждый результат (успех
-        или "не подошло ни одно правило") пишет в журнал."""
+        """Пытается починить места из locations (dict 'file'/'line'/'message'). Для каждого
+        файла: сначала правило уровня файла (CRLF после «\\»; после него остальные места файла
+        не разбираются — их проверит повторный запуск SDK), иначе построчные правила.
+        Файл пишется один раз, а перед первой правкой его первоначальный вид попадает в
+        резервный архив."""
+        by_file = {}
         for loc in locations:
-            path = os.path.join(project_dir, *loc["file"].split("/"))
+            by_file.setdefault(loc["file"], []).append(loc)
+        for file_rel, locs in by_file.items():
+            path = os.path.join(project_dir, *file_rel.split("/"))
             try:
                 with open(path, "r", encoding="utf-8", newline="") as f:
                     lines = f.readlines()
             except Exception as e:
-                self._log(tr("  {0}: ОШИБКА чтения ({1})").format(loc["file"], e))
+                self._log(tr("  {0}: ОШИБКА чтения ({1})").format(file_rel, e))
                 continue
-            new_lines, desc = rpy_autofix.apply_fix_at_line(lines, loc["line"])
-            if desc is None:
-                self._log(
-                    tr("  {0}, строка {1}: не подошло ни одно известное "
-                    "правило автоисправления ({2})")
-                    .format(loc["file"], loc["line"], loc["message"])
-                )
+
+            new_lines, desc = rpy_autofix.apply_file_level_fix(lines, [l["line"] for l in locs])
+            if desc is not None:
+                if not self._backup_ok(project_dir, path):
+                    self._log(tr("  {0}: не удалось сделать резервную копию — файл не изменён.").format(file_rel))
+                    continue
+                try:
+                    with open(path, "w", encoding="utf-8", newline="") as f:
+                        f.writelines(new_lines)
+                except Exception as e:
+                    self._log(tr("  {0}: ОШИБКА записи ({1})").format(file_rel, e))
+                    continue
+                self._log(tr("  {0}: {1}").format(file_rel, desc))
+                continue
+
+            cur = lines
+            changed = False
+            for loc in locs:
+                fixed, desc = rpy_autofix.apply_fix_at_line(cur, loc["line"])
+                if desc is None:
+                    self._log(
+                        tr("  {0}, строка {1}: не подошло ни одно известное "
+                        "правило автоисправления ({2})")
+                        .format(file_rel, loc["line"], loc["message"])
+                    )
+                    continue
+                cur = fixed
+                changed = True
+                self._log(tr("  {0}, строка {1}: {2}").format(file_rel, loc["line"], desc))
+            if not changed:
+                continue
+            if not self._backup_ok(project_dir, path):
+                self._log(tr("  {0}: не удалось сделать резервную копию — файл не изменён.").format(file_rel))
                 continue
             try:
                 with open(path, "w", encoding="utf-8", newline="") as f:
-                    f.writelines(new_lines)
+                    f.writelines(cur)
             except Exception as e:
-                self._log(tr("  {0}: ОШИБКА записи ({1})").format(loc["file"], e))
-                continue
-            self._log(tr("  {0}, строка {1}: {2}").format(loc["file"], loc["line"], desc))
+                self._log(tr("  {0}: ОШИБКА записи ({1})").format(file_rel, e))
 
     def _delete_lines(self, project_dir, keys):
-        """Удаляет строки, перечисленные в keys (множество пар
-        (file_rel, line_no)), целиком из соответствующих файлов. Строки
-        внутри одного файла удаляются от конца к началу, чтобы номера
-        остальных удаляемых строк не съезжали по ходу удаления."""
+        """Удаляет строки, перечисленные в keys (множество пар (file_rel, line_no)), из
+        соответствующих файлов — после резервной копии файла. Строки внутри цепочки
+        продолжения через «\\» не удаляются: это склеило бы соседние операторы и испортило
+        код (такие файлы обрабатывает последняя мера — карантин). Строки внутри одного
+        файла удаляются от конца к началу, чтобы номера остальных не съезжали."""
         by_file = {}
         for file_rel, line_no in keys:
             by_file.setdefault(file_rel, []).append(line_no)
@@ -2431,8 +3276,21 @@ class App(tk.Tk):
             except Exception as e:
                 self._log(tr("  {0}: ОШИБКА чтения ({1})").format(file_rel, e))
                 continue
+            chain = [n for n in sorted(set(line_nos)) if rpy_autofix.in_continuation_chain(lines, n)]
+            if chain:
+                self._log(
+                    tr("  {0}: строки внутри цепочки продолжения через «\\» не удаляю "
+                       "(удаление склеило бы соседний код): {1}").format(
+                           file_rel, self._format_line_ranges(chain))
+                )
+            todo = [n for n in sorted(set(line_nos)) if n not in chain]
+            if not todo:
+                continue
+            if not self._backup_ok(project_dir, path):
+                self._log(tr("  {0}: не удалось сделать резервную копию — файл не изменён.").format(file_rel))
+                continue
             removed = []
-            for line_no in sorted(set(line_nos), reverse=True):
+            for line_no in sorted(todo, reverse=True):
                 lines, text = rpy_autofix.delete_line(lines, line_no)
                 if text is not None:
                     removed.append((line_no, text))
@@ -2447,6 +3305,21 @@ class App(tk.Tk):
                     tr("  {0}, строка {1}: строка удалена целиком — было: {2!r}")
                     .format(file_rel, line_no, text)
                 )
+
+    @staticmethod
+    def _format_line_ranges(numbers):
+        """[144, 145, 146, 189] -> '144–146, 189' (для краткости журнала)."""
+        parts = []
+        start = prev = None
+        for n in numbers + [None]:
+            if start is None:
+                start = prev = n
+            elif n is not None and n == prev + 1:
+                prev = n
+            else:
+                parts.append(str(start) if start == prev else "{0}–{1}".format(start, prev))
+                start = prev = n
+        return ", ".join(parts)
 
     # ------------------------------------------------------------------
     # Запуск локального сервера LibreTranslate
@@ -2592,29 +3465,50 @@ class App(tk.Tk):
             messagebox.showerror(tr("Неверное значение"), str(e))
             return None
 
-    def _start_launch_gemma(self):
+    def _start_launch_gemma(self, restart_proc=None):
+        """Запуск Translate Gemma. restart_proc — прежний процесс сервера (его сначала
+        останавливаем: перезапуск при смене «Типа перевода»). Возвращает True, если запуск
+        начался (параметры прошли проверку)."""
         prep = self._prepare_mtp(self.gemma_mtp_var, self.gemma_model_path_var,
                                  translate_gemma.DEFAULT_MTP)
         if prep is None:
-            return
+            return False
         mtp, mtp_path = prep
         params = self._collect_llama_params(
             self.gemma_model_path_var, self.gemma_ngl_var, self.gemma_np_var,
             self.gemma_ctx_var, self.gemma_ntokens_var, self.gemma_url_var, translate_gemma)
         if params is None:
-            return
+            return False
+        mode = self._mode_code()          # Tk-переменные — только в главном потоке
         self.launch_gemma_btn.configure(state="disabled")
         threading.Thread(
-            target=self._launch_gemma_worker, args=(params, mtp, mtp_path), daemon=True,
+            target=self._launch_gemma_worker, args=(params, mtp, mtp_path, mode, restart_proc),
+            daemon=True,
         ).start()
+        return True
 
-    def _launch_gemma_worker(self, params, mtp=0, mtp_path=None):
+    def _stop_old_server(self, proc, title, mode):
+        if proc is None:
+            return
+        self._log(tr("Перезапускаю {0}: тип перевода «{1}».").format(
+            title, mode_display(mode)))
+        if not gemma_launcher.stop_process(proc):
+            self._log(tr("Не удалось остановить прежний сервер {0} — закройте его окно вручную.")
+                      .format(title))
+
+    def _launch_gemma_worker(self, params, mtp=0, mtp_path=None, mode=None, restart_proc=None):
+        mode = mode or gemma_launcher.DEFAULT_MODE
         try:
-            gemma_launcher.launch(
+            self._stop_old_server(restart_proc, "Translate Gemma", mode)
+            _cmd, proc = gemma_launcher.launch(
                 params["folder"], params["model_path"], params["ngl"], params["np"],
                 params["ctx"], params["n_predict"], params["base_url"], log=self._log,
+                extra_args=gemma_launcher.sampling_args("gemma", mode),
                 mtp_tokens=mtp, mtp_path=mtp_path,
             )
+            self._server_info["gemma"] = {"proc": proc, "mode": mode}
+            self._log(tr("Тип перевода: «{0}» (параметры выборки: {1}).").format(
+                mode_display(mode), " ".join(gemma_launcher.sampling_args("gemma", mode))))
             if mtp:
                 self._log(tr("MTP: использую файл {0}{1}.").format(
                     os.path.basename(mtp_path), tr(", MTP: {0} токенов").format(mtp)))
@@ -2633,31 +3527,39 @@ class App(tk.Tk):
     # ------------------------------------------------------------------
     # Запуск локального сервера Gemma 4
     # ------------------------------------------------------------------
-    def _start_launch_gemma4(self):
+    def _start_launch_gemma4(self, restart_proc=None):
         # MTP проверяем здесь (в главном потоке), чтобы показать предупреждения/выбор.
         prep = self._prepare_mtp(self.gemma4_mtp_var, self.gemma4_model_path_var,
                                  gemma4_translate.DEFAULT_MTP)
         if prep is None:
-            return
+            return False
         mtp, mtp_path = prep
         params = self._collect_llama_params(
             self.gemma4_model_path_var, self.gemma4_ngl_var, self.gemma4_np_var,
             self.gemma4_ctx_var, self.gemma4_ntokens_var, self.gemma4_url_var, gemma4_translate)
         if params is None:
-            return
+            return False
+        mode = self._mode_code()
         self.launch_gemma4_btn.configure(state="disabled")
         threading.Thread(
-            target=self._launch_gemma4_worker, args=(params, mtp, mtp_path), daemon=True,
+            target=self._launch_gemma4_worker, args=(params, mtp, mtp_path, mode, restart_proc),
+            daemon=True,
         ).start()
+        return True
 
-    def _launch_gemma4_worker(self, params, mtp=0, mtp_path=None):
+    def _launch_gemma4_worker(self, params, mtp=0, mtp_path=None, mode=None, restart_proc=None):
+        mode = mode or gemma_launcher.DEFAULT_MODE
         try:
-            gemma_launcher.launch(
+            self._stop_old_server(restart_proc, "Gemma 4", mode)
+            _cmd, proc = gemma_launcher.launch(
                 params["folder"], params["model_path"], params["ngl"], params["np"],
                 params["ctx"], params["n_predict"], params["base_url"], log=self._log,
-                extra_args=gemma4_translate.EXTRA_SERVER_ARGS, mtp_tokens=mtp,
-                mtp_path=mtp_path,
+                extra_args=gemma4_translate.EXTRA_SERVER_ARGS + gemma_launcher.sampling_args("gemma4", mode),
+                mtp_tokens=mtp, mtp_path=mtp_path,
             )
+            self._server_info["gemma4"] = {"proc": proc, "mode": mode}
+            self._log(tr("Тип перевода: «{0}» (параметры выборки: {1}).").format(
+                mode_display(mode), " ".join(gemma_launcher.sampling_args("gemma4", mode))))
             if mtp:
                 self._log(tr("MTP: использую файл {0}{1}.").format(
                     os.path.basename(mtp_path), tr(", MTP: {0} токенов").format(mtp)))
@@ -2714,7 +3616,9 @@ class App(tk.Tk):
 
         self.prepare_btn.configure(state="disabled")
         self.generate_tl_btn.configure(state="disabled")
+        self.generate_tl_experimental_btn.configure(state="disabled")
         self.update_fonts_btn.configure(state="disabled")
+        self.delete_rpa_btn.configure(state="disabled")
         self.start_btn.configure(state="disabled")
         self.log_text.delete("1.0", "end")
         self.status_var.set(tr("Обновляю шрифты и меню языка..."))
@@ -2943,6 +3847,7 @@ class App(tk.Tk):
         # --- Фаза 1: читаем все файлы и собираем уникальные строки,
         # которые нужно перевести, чтобы перевести их пачками (несколько
         # строк за один запрос) — это в разы быстрее, чем по одной. -----
+        self._log_gap()
         self._log(tr("Читаю файлы и ищу непереведённые строки..."))
         files_lines = {}
         all_needed = set()
@@ -2956,6 +3861,19 @@ class App(tk.Tk):
             all_needed |= core.collect_needed_texts(
                 lines, overwrite=overwrite, key_fn=key_fn, resolve_fn=resolve_fn,
                 protected=protected_for(path))
+
+        if speaker_cfg and resolve_fn is not None:
+            # Какие метки говорящих реально уходят переводчику — чтобы было видно,
+            # распознан ли игрок (метка John/Anna) и что получают остальные.
+            who_count = {}
+            for _lines in files_lines.values():
+                for _entry in core.find_translatable(_lines):
+                    if _entry['type'] == 'dialogue' and _entry['who']:
+                        who_count[_entry['who']] = who_count.get(_entry['who'], 0) + 1
+            if who_count:
+                self._log(tr("Метки говорящих, которые уходят переводчику (код → метка, строк):"))
+                for _who, _n in sorted(who_count.items(), key=lambda kv: -kv[1])[:10]:
+                    self._log("  {0} → {1} ({2})".format(_who, resolve_fn(_who) or "—", _n))
 
         already_cached = sum(1 for t in all_needed if t in cache)
         already_unfit = sum(1 for t in all_needed if t in unfit and t not in cache)
@@ -2981,6 +3899,7 @@ class App(tk.Tk):
             return getattr(translator, "_fatal_error", None)
 
         if all_needed:
+            self._log_gap()
             if incremental:
                 self._log(
                     tr("Перевожу построчно, потоков: {0}. Переводы записываются в "

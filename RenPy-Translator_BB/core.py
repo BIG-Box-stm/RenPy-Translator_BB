@@ -75,10 +75,17 @@ RE_DLG = re.compile(
 # получившаяся строка может не просто выглядеть некрасиво, а сломать игру
 # (Ren'Py пытается интерполировать "%" как формат-спецификатор и падает
 # с ошибкой, если синтаксис повреждён).
+#
+# Флаг «пробел» (редкая форма "% d") допускается только если за буквой
+# спецификатора НЕ идёт ещё одна буква: иначе обычный текст вроде
+# "100% sure" или "50% off" принимался бы за подстановку "% s"/"% o" и
+# превращался в "100{tag0}ure" (слово терялось). Формы без пробела
+# (%s, %d, %(name)s, %dth) работают как раньше.
 _RE_FORMAT_SPEC = (
-    r'%\(\w+\)[#0\-+ ]*\d*(?:\.\d+)?[a-zA-Z]'   # %(name)s, %(count)d, ...
-    r'|%[#0\-+ ]*\d*(?:\.\d+)?[a-zA-Z]'          # %s, %d, %.2f, ...
-    r'|%%'                                        # экранированный %% (буквальный процент)
+    r'%\(\w+\)[#0\-+]*\d*(?:\.\d+)?[a-zA-Z]'                 # %(name)s, %(count)d, ...
+    r'|%[#0\-+]*\d*(?:\.\d+)?[a-zA-Z]'                        # %s, %d, %.2f, ...
+    r'|%[#0\-+]* [#0\-+ ]*\d*(?:\.\d+)?[a-zA-Z](?![A-Za-z])'  # "% d" (флаг-пробел), но не "% sure"
+    r'|%%'                                                    # экранированный %% (буквальный процент)
 )
 _PROTECT_ALT = _RE_FORMAT_SPEC + r'|\{[^{}]*\}|\[[^\[\]]*\]|\\n|\\"|\\\\'
 _RE_PROTECT = re.compile(_PROTECT_ALT)
@@ -112,11 +119,14 @@ _RE_PROTECT_RUN = re.compile('(?:' + _PROTECT_ALT + ')+')
 #    без правки кода — см. parse_marker_template() и set_marker() ниже.
 #    Формат задаётся шаблоном вида "Zqtx{N}xtqZ", где {N} — номер
 #    защищённого куска.
-_TOKEN_OPEN = "Zqtx"
-_TOKEN_CLOSE = "xtqZ"
+# 5) По умолчанию программа теперь использует шаблон "{tag{N}}" (маркеры
+#    вида {tag0}, {tag1}) — он выбран автором по результатам практики; другие
+#    варианты по-прежнему доступны в списке «Разделитель».
+_TOKEN_OPEN = "{tag"
+_TOKEN_CLOSE = "}"
 _RE_TOKEN = re.compile(re.escape(_TOKEN_OPEN) + r'(\d+)' + re.escape(_TOKEN_CLOSE))
 
-DEFAULT_MARKER_TEMPLATE = "Zqtx{N}xtqZ"
+DEFAULT_MARKER_TEMPLATE = "{tag{N}}"
 
 # Режим "Без разделителя": теги/подстановки НЕ заменяются маркерами, в
 # переводчик уходит исходная строка как есть ({b}, [name], %s и т.д.).
@@ -498,6 +508,36 @@ def tokens_preserved(source_protected, translated):
 _RE_TRANSLATE_BLOCK = re.compile(r'^translate[ \t]+\S+[ \t]+([A-Za-z0-9_]+)[ \t]*:[ \t]*$')
 
 
+# Строки вида "<слово> \"текст\"", которые на самом деле НЕ реплики, а операторы
+# Ren'Py (voice "a.wav", play music "x.ogg", show movie..., scene "bg" и т.д.).
+# Определяем по первому слову в позиции «кто говорит»: у реплики там имя
+# персонажа, у оператора — служебное слово. Так не важно, что именно в
+# кавычках (audio/..., video/..., путь, имя картинки).
+_NOT_SAY_WORDS = frozenset({
+    'add', 'anchor', 'area', 'at', 'background', 'bar', 'button', 'call',
+    'camera', 'default', 'define', 'drag', 'elif', 'else', 'fixed', 'font',
+    'foreground', 'frame', 'grid', 'has', 'hide', 'hbox', 'hotbar', 'hotspot',
+    'hvbox', 'id', 'image', 'imagemap', 'init', 'input', 'jump', 'key',
+    'label', 'layeredimage', 'layout', 'menu', 'mousearea', 'nearrect', 'null',
+    'old', 'new', 'on', 'pause', 'play', 'python', 'queue', 'return', 'scene',
+    'screen', 'scrollbar', 'scrollbars', 'side', 'show', 'size_group', 'stop',
+    'style', 'style_prefix', 'text', 'textbutton', 'timer', 'transform',
+    'translate', 'use', 'variant', 'vbar', 'vbox', 'viewport', 'voice',
+    'window', 'with', 'xalign', 'xanchor', 'xfill', 'xpos', 'xsize', 'yalign',
+    'yanchor', 'yfill', 'ypos', 'ysize', 'zorder', 'exclude', 'hover_sound',
+    'thumb',
+})
+
+
+def _is_voice_who(who):
+    """True, если «кто говорит» — служебный оператор Ren'Py (voice, play, show ...),
+    а не персонаж: такую строку переводить нельзя."""
+    parts = who.split()
+    if not parts or parts[0].startswith('"'):
+        return False
+    return parts[0].lstrip('@+-').lower() in _NOT_SAY_WORDS
+
+
 def find_translatable(lines):
     """Итератор мест для перевода в файле. Ничего не переводит и не
     меняет lines — только находит и описывает места. Общая логика для
@@ -548,24 +588,57 @@ def find_translatable(lines):
                     continue
 
         # --- блок диалога (комментарий + строка для перевода) ----------
+        # Обычный блок: две строки подряд —
+        #     # e "Hello"
+        #     e "Hello"
+        # Блок с озвучкой (voice) — по две строки каждого вида:
+        #     # voice "audio/a.wav"
+        #     # e "Hello"
+        #     voice "audio/a.wav"
+        #     e "Hello"
+        # Поэтому берём ГРУППУ подряд идущих комментариев и группу
+        # идущих сразу за ней строк кода, строки voice отбрасываем и
+        # сопоставляем реплики по порядку (кто говорит должен совпасть).
         m_c = RE_COMMENT_DLG.match(line)
         if m_c and i + 1 < n:
-            m_d = RE_DLG.match(_strip_eol(lines[i + 1]))
-            if (m_d
-                    and m_d.group('indent') == m_c.group('indent')
-                    and m_d.group('who') == m_c.group('who')):
-                block_dlg_n += 1
-                yield {
-                    'type': 'dialogue',
-                    'key': 'd:{0}#{1}'.format(block, block_dlg_n),
-                    'orig_quoted': m_c.group('str'),
-                    'code_line_idx': i + 1,
-                    'code_indent': m_d.group('indent'),
-                    'who': m_d.group('who'),
-                    'current_inner': m_d.group('str')[1:-1],
-                    'is_dup_of_original': m_d.group('str') == m_c.group('str'),
-                }
-                i += 2
+            indent = m_c.group('indent')
+            comments = []
+            k = i
+            while k < n:
+                mc = RE_COMMENT_DLG.match(_strip_eol(lines[k]))
+                if not mc or mc.group('indent') != indent:
+                    break
+                comments.append((k, mc))
+                k += 1
+            codes = []
+            j = k
+            while j < n:
+                md = RE_DLG.match(_strip_eol(lines[j]))
+                if not md or md.group('indent') != indent or md.group('who').strip() in ('old', 'new'):
+                    break
+                codes.append((j, md))
+                j += 1
+            c_say = [c for c in comments if not _is_voice_who(c[1].group('who'))]
+            d_say = [d for d in codes if not _is_voice_who(d[1].group('who'))]
+            pairs = []
+            for (_ci, mc), (di, md) in zip(c_say, d_say):
+                if md.group('who') != mc.group('who'):
+                    break
+                pairs.append((mc, di, md))
+            if pairs:
+                for mc, di, md in pairs:
+                    block_dlg_n += 1
+                    yield {
+                        'type': 'dialogue',
+                        'key': 'd:{0}#{1}'.format(block, block_dlg_n),
+                        'orig_quoted': mc.group('str'),
+                        'code_line_idx': di,
+                        'code_indent': md.group('indent'),
+                        'who': md.group('who'),
+                        'current_inner': md.group('str')[1:-1],
+                        'is_dup_of_original': md.group('str') == mc.group('str'),
+                    }
+                i = pairs[-1][1] + 1
                 continue
 
         i += 1

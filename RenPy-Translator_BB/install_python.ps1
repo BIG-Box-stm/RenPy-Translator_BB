@@ -1,4 +1,4 @@
-﻿# Установка Python для Universal RenPy Translator / Python installer for Universal RenPy Translator
+# Установка Python для Universal RenPy Translator / Python installer for Universal RenPy Translator
 # Файл должен быть сохранён в UTF-8 с BOM (так PowerShell 5 правильно читает русский текст).
 # Коды выхода: 0 - Python установлен, 2 - пользователь отказался, 1 - ошибка.
 $ErrorActionPreference = 'Stop'

@@ -56,6 +56,11 @@ _RE_CHARACTER_START = re.compile(
 _RE_ARG_NAME = re.compile(
     r'^\s*(?P<wrap>_\(\s*)?(?P<q>["\'])(?P<name>(?:\\.|(?!(?P=q)).)*)(?P=q)(?(wrap)\s*\)|)'
 )
+# dynamic=True: «имя» — не текст, а ВЫРАЖЕНИЕ (обычно имя переменной, например
+# Character('yourName', dynamic=True)), которое Ren'Py вычисляет при каждой
+# реплике. Подставлять в него перевод нельзя (игра упадёт с ошибкой), а как
+# метка говорящего оно — имя игрока, а не слово «yourName».
+_RE_DYNAMIC = re.compile(r'\bdynamic\s*=\s*True\b')
 _RE_WHO_FONT = re.compile(r'\bwho_font\s*=\s*(?P<q>["\'])(?P<font>(?:\\.|(?!(?P=q)).)*)(?P=q)')
 
 
@@ -142,6 +147,7 @@ def _parse_character_defs(text):
             continue                      # например "A" + "B" — не просто строка
         fm = _RE_WHO_FONT.search(args, nm.end())
         result.append({
+            "dynamic": bool(_RE_DYNAMIC.search(args, nm.end())),
             "code": m.group("code"),
             "name": nm.group("name"),
             "quote": nm.group("q"),
@@ -169,6 +175,15 @@ def _convert_quote(inner, from_q, to_q):
 
 
 PLAYER_PLACEHOLDER = "Player"
+# Имена-заглушки, которыми разработчики часто подписывают реплики главного героя
+# (его настоящее имя вводит игрок): такой персонаж — «игрок», как и имя со
+# вставкой "[...]". Переводчику вместо заглушки уходит нейтральная метка с
+# полом игрока, иначе заглушка ("Your name", "Name") переводилась бы и попадала
+# в перевод вместо метки пола.
+PLAYER_LIKE_NAMES = {
+    "you", "your name", "name", "player", "protagonist", "main character",
+    "mc", "me", "yourself", "hero", "heroine", "pov",
+}
 NARRATOR_PLACEHOLDER = "Narrator"
 
 
@@ -196,7 +211,7 @@ def scan_character_names(game_dir):
             continue
         for d in _parse_character_defs(text):
             name = _plain_name(d["name"])
-            if "[" in name:
+            if d["dynamic"] or "[" in name:
                 name = PLAYER_PLACEHOLDER
             result.setdefault(d["code"], name)
     return result
@@ -214,9 +229,16 @@ def resolve_speaker_name(who, names):
     if who[0] in "\"'":
         # Динамическое имя — это уже сама строка-говорящий, буквально;
         # снимаем внешние кавычки и возвращаем как есть.
-        return who[1:-1] if len(who) >= 2 and who[-1] == who[0] else who
+        literal = who[1:-1] if len(who) >= 2 and who[-1] == who[0] else who
+        return PLAYER_PLACEHOLDER if literal.strip().lower() in PLAYER_LIKE_NAMES else literal
     code = who.split()[0]
-    return names.get(code, code)
+    if code not in names:
+        return code
+    name = names[code]
+    # Герой, подписанный заглушкой («You», «Your name»...), — это игрок, как и в
+    # speaker_label_for_gender(): иначе Translate Gemma получила бы «You» вместо
+    # «Player» и выбирала бы род по слову «You».
+    return PLAYER_PLACEHOLDER if name.strip().lower() in PLAYER_LIKE_NAMES else name
 
 
 # ---------------------------------------------------------------------------
@@ -300,7 +322,7 @@ def _scan_character_definitions(game_dir):
             continue
         rel = os.path.relpath(path, game_dir).replace(os.sep, "/")
         for d in _parse_character_defs(text):
-            if "[" in d["name"]:
+            if d["dynamic"] or "[" in d["name"]:
                 continue  # динамическое имя — фиксированного текста для подмены нет
             result.append({
                 "code": d["code"],
@@ -313,6 +335,46 @@ def _scan_character_definitions(game_dir):
     return result
 
 
+def dynamic_codes(game_dir):
+    """Коды персонажей с dynamic=True (имя — выражение, а не текст)."""
+    codes = set()
+    for path in _iter_source_rpy_files(game_dir):
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                text = f.read()
+        except Exception:
+            continue
+        for d in _parse_character_defs(text):
+            if d["dynamic"]:
+                codes.add(d["code"])
+    return codes
+
+
+def _drop_entries(names_path, codes):
+    """Удаляет из файла имён записи с указанными кодами. Возвращает список
+    удалённых кодов."""
+    if not codes or not os.path.isfile(names_path):
+        return []
+    with open(names_path, "r", encoding="utf-8", newline="") as f:
+        lines = f.read().split("\n")
+    out, removed, skipping = [], [], False
+    for line in lines:
+        m = _RE_NAME_ENTRY_HEADER.match(line.rstrip("\r"))
+        if m:
+            skipping = m.group("code") in codes
+            if skipping:
+                removed.append(m.group("code"))
+        elif skipping and not line.strip():
+            skipping = False
+            continue                      # пустая строка-разделитель удаляемой записи
+        if not skipping:
+            out.append(line)
+    if removed:
+        with open(names_path, "w", encoding="utf-8", newline="") as f:
+            f.write("\n".join(out))
+    return removed
+
+
 def update_character_names_file(game_dir, names_path, log=None):
     """Сканирует game_dir на определения персонажей и ДОПИСЫВАЕТ в
     names_path только те коды, которых там ещё нет — уже существующие
@@ -321,6 +383,12 @@ def update_character_names_file(game_dir, names_path, log=None):
     файле перестал бы быть настоящим оригиналом. Возвращает число
     добавленных новых персонажей."""
     log = log or (lambda msg: None)
+    # Записи персонажей с dynamic=True, попавшие в файл прежними версиями
+    # программы, удаляются: подмена такого «имени» ломает игру.
+    removed = _drop_entries(names_path, dynamic_codes(game_dir))
+    if removed:
+        log(tr("Из файла имён удалены персонажи с динамическим именем (dynamic=True): {0}.")
+            .format(", ".join(removed)))
     existing = parse_names_file(names_path)
     known_codes = {e["code"] for e in existing}
 
@@ -477,9 +545,17 @@ def apply_character_names(game_dir, entries, use_translated, light_font_rel=None
     log = log or (lambda msg: None)
     stats = {"changed": 0, "untranslated": 0}
     warned_no_light_font = False
+    skip_codes = dynamic_codes(game_dir)
+    skipped = [e["code"] for e in entries if e["code"] in skip_codes]
+    if skipped:
+        log(tr("Динамические имена (dynamic=True) не подменяются: {0}.").format(", ".join(skipped)))
+        # При откате (use_translated=False) значение возвращается в исходное, чтобы
+        # исправить файлы, испорченные прежними версиями программы.
 
     for e in entries:
         code = e["code"]
+        if code in skip_codes and use_translated:
+            continue
         is_translated = bool(e["new"]) and e["new"] != e["old"]
 
         if use_translated:
@@ -533,7 +609,7 @@ def speaker_label_for_gender(who, names, player_gender="male"):
     if code not in names:
         return None
     name = names[code]
-    if name == PLAYER_PLACEHOLDER:
+    if name == PLAYER_PLACEHOLDER or name.strip().lower() in PLAYER_LIKE_NAMES:
         return "{0} ({1})".format(PLAYER_PLACEHOLDER, player_gender)
     return name
 
