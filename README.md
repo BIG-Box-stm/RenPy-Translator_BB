@@ -449,6 +449,9 @@ Enabled by default. Translations are saved to a cache inside the target-language
 
 «Stop» stops the current translation. Results that have already been saved are retained.
 
+> [!TIP]
+> Once the translation process is complete, it is recommended to select a different delimiter (for example, Zqtx{N}xtqZ) and run the game translation again. The tool will process ONLY those lines where an error occurred during the previous pass—specifically, instances where the delimiter was not preserved correctly. This step will help translate most of the remaining lines.
+
 ## Localized Character Names
 
 While generating localization files, the program attempts to find character definitions in the source files and creates a corresponding file in the translation folder. This file is translated in the same way as the game itself.
