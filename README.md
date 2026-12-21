@@ -22,9 +22,11 @@ Have you ever wanted to play a visual novel built on the Ren'Py engine, only to 
 
 RenPy-Translator\_BB is a multifunctional program for preparing and localizing games built with the Ren'Py engine using offline and online translators.
 
-RenPy-Translator\_BB supports local neural language models through a local `llama.cpp` server, the local LibreTranslate dictionary, and the online Google Translate and DeepL translation services.
+RenPy-Translator\_BB supports local neural language models, the local LibreTranslate dictionary, and the online Google Translate and DeepL translation services.
 
-This program automates several stages of the localization process: unpacking `.rpa` game archives, decompiling `.rpyc` scripts, fixing syntax errors introduced during decompilation, generating Ren'Py translation files, translating text (including UI screens, dialogue, and character names), and integrating fonts that support the target language. It also includes a module for editing game save files. Previously, this process required downloading and installing multiple separate tools from various sources, running each one individually, figuring out its specific function and expected output, troubleshooting errors (often with no clear solution), and manually translating everything via online translation services—which frequently yielded mediocre results. I have consolidated all these steps into a single interface, ensuring the tools work together seamlessly. Simply follow the guide below, and you will be able to translate any game built on the Ren'Py engine with just a few clicks.
+The program automates several localization steps: extracting `.rpa` game archives, decompiling `.rpyc` scripts, fixing syntax damaged during decompilation, creating Ren'Py translation files, translating text (screens, dialogue, and character names), and adding fonts that support the target language. It also includes a game save editor.
+
+Previously, translating a game meant downloading and installing several different programs from various sources, running each one individually, figuring out what it did and what to expect as a result, troubleshooting errors (for which solutions often couldn't be found), and manually translating everything via an online translator—which usually yielded mediocre quality. I have consolidated all these steps into a single interface and ensured that everything works together seamlessly. Simply follow the guide below, and you will be able to translate any game built on the Ren'Py engine with just a few clicks.
 
 > [!NOTE]
 > Languages supported in the current version: **English, Russian, Ukrainian, German, French, Spanish, Italian, Polish, Portuguese, Chinese, Japanese, Korean, Turkish, Arabic, Hindi, Indonesian, and Vietnamese.**
@@ -121,41 +123,51 @@ The main workflow in two images (click on an image to enlarge):
 
 Basic workflow, step-by-step (click on an image to enlarge):
 
-### 0. Initial Launch and Installation
+### Initial Launch and Installation
+
 <p align="center">
   <img src="RenPy-Translator_BB/images/wizard.png" width="450" ​​alt="wizard">
 </p>
+
 1. Extract the program archive into a separate folder.
 2. Run `RenPy_Translator.bat`.
 3. Follow the instructions in the "Installation Wizard" that appears: select the required components and agree to their installation.
 
-### 1. Select a Game
+### Select a Game
+
 <p align="center">
   <img src="RenPy-Translator_BB/images/step1.png" width="450" ​​alt="step1">
 </p>
+
 1. In the «Game Folder» field, click «Browse…».
 2. Select the game's root folder.
 
-### 2. Prepare the Game for Localization
+### Prepare the Game for Localization
+
 <p align="center">
   <img src="RenPy-Translator_BB/images/step2.png" width="450" ​​alt="step2">
 </p>
+
 1. Click «Prepare game (unpack .rpa / .rpyc files)" and confirm the download of the `unrpyc` tool.
 2. The «Delete packed .rpa files» button is an optional cleanup step—use it **only after unpacking**. This is recommended to free up disk space (these files are no longer needed for translation or for the game to function).
 
-### 3. Create Localization Files
+### Create Localization Files
+
 <p align="center">
   <img src="RenPy-Translator_BB/images/step3.png" width="450" ​​alt="step3">
 </p>
+
 0. Ensure that the game version and the SDK version are compatible: the initial digits should match, and the SDK version should not be lower than the game version.
 1. Select the «Original Language» — the language of the game.
 2. Select the «Target Language» — the language into which the game will be translated.
 3. Click the «Generate translation files" button. If an error occurs, or if the SDK returns an empty result for any reason, use the «Experimental — create without SDK» option as a fallback.
 
-### 4. Select and configure the translator
+### Select and configure the translator
+
 <p align="center">
   <img src="RenPy-Translator_BB/images/step4.png" width="800" alt="step4">
 </p>
+
 This section covers the setup process specifically for the TranslateGemma and Gemma 4 translators. The process for other translators is identical, with the exception that the second step (configuration) is skipped.
 1. From the «Translator» dropdown menu, select either Gemma 4 or TranslateGemma.
 2. Specify the path to your `llama.cpp` installation and the path to the `.gguf` model file. If you used the "Installation Wizard," these paths will be filled in automatically.
@@ -163,17 +175,21 @@ This section covers the setup process specifically for the TranslateGemma and Ge
 4. Launch the translator and wait for a confirmation message in the window that appears, indicating that it has started successfully (see the next step, point 1 — "Running on http://...:...").
 5. Click the "Check translator" button. If everything is set up correctly, a success message will appear; otherwise, the program will indicate what went wrong.
 
-### 5. Start the translation
+### Start the translation
+
 <p align="center">
   <img src="RenPy-Translator_BB/images/step5.png" width="450" ​​alt="step5">
 </p>
+
 1. Ensure that the local server is running (if you have selected LibreTranslate or a neural network-based translator) — the command line interface should display a line stating "Running on http://...:...".
 2. Ensure the «Use translation cache» checkbox is selected, then click the «Start translation» button.
 
-### 6. After translation
+### After translation
+
 <p align="center">
   <img src="RenPy-Translator_BB/images/step6.png" width="450" ​​alt="step6">
 </p>
+
 Once the translation is complete (a corresponding message will appear in the log), use the following features:
 
 1. Select the font you wish to add to the game from the drop-down menu (you can choose a font from the program's folder or one installed on your Windows system).
