@@ -19,7 +19,7 @@ Unless a component is explicitly marked as included with the application, it is 
 - **License:** SIL Open Font License 1.1 (OFL-1.1)
 - **Source:** [https://github.com/lxgw/LxgwWenkaiTC](https://github.com/lxgw/LxgwWenkaiTC)
 - **License information:** [https://github.com/lxgw/LxgwWenkaiTC/blob/main/OFL.txt](https://github.com/lxgw/LxgwWenkaiTC/blob/main/OFL.txt)
-- **Bundled license copy:** [RenPy-Translator_BB/game/fonts/OFL.txt](RenPy-Translator_BB/game/fonts/OFL.txt)
+- **Bundled license copy:** [RenPy-Translator_BB/game/fonts/OFL-LXGW.txt](RenPy-Translator_BB/game/fonts/OFL-LXGW.txt)
 
 The LXGW WenKai TC font files are included with the application. The project describes LXGW WenKai TC as a derivative of Klee One by FONTWORKS. See the upstream project for its attribution and licensing information.
 
