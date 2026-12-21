@@ -48,8 +48,8 @@ import re
 # отдельно (_find_call_end): он может занимать несколько строк и иметь
 # комментарий после себя.
 _RE_CHARACTER_START = re.compile(
-    r'^[ \t]*(?:(?:define|default)[ \t]+(?:-?\d+[ \t]+)?|\$[ \t]*)?(?P<code>\w+)[ \t]*=[ \t]*'
-    r'(?:ADV|NVL)?Character[ \t]*\(',
+    r'^[ \t]*(?:(?:define|default)[ \t]+(?:-?\d+[ \t]+)?|\$[ \t]*)?'
+    r'(?P<ns>character\.)?(?P<code>\w+)[ \t]*=[ \t]*(?P<func>\w+)[ \t]*\(',
     re.MULTILINE,
 )
 # Первый позиционный аргумент: "Имя", 'Имя' либо _("Имя").
@@ -62,6 +62,7 @@ _RE_ARG_NAME = re.compile(
 # метка говорящего оно — имя игрока, а не слово «yourName».
 _RE_DYNAMIC = re.compile(r'\bdynamic\s*=\s*True\b')
 _RE_WHO_FONT = re.compile(r'\bwho_font\s*=\s*(?P<q>["\'])(?P<font>(?:\\.|(?!(?P=q)).)*)(?P=q)')
+_RE_WHAT_FONT = re.compile(r'\bwhat_font\s*=\s*(?P<q>["\'])(?P<font>(?:\\.|(?!(?P=q)).)*)(?P=q)')
 
 
 def _skip_string(text, i):
@@ -124,7 +125,52 @@ def _find_call_end(text, open_idx):
     return None
 
 
-def _parse_character_defs(text):
+_CHARACTER_FUNCS = {"Character", "ADVCharacter", "NVLCharacter"}
+# Свои «обёртки» игры вокруг Character: Speaker = Character, partial(...), class, def.
+# Все выражения применяются к ОДНОЙ строке: многострочный шаблон здесь уже приводил
+# к зависанию на больших играх (катастрофический перебор вариантов).
+_RE_ALIAS = re.compile(
+    r'^[ \t]*(?:(?:define[ \t]+|\$[ \t]*)?(?P<a>\w+)[ \t]*=[ \t]*'
+    r'(?:(?:renpy\.partial|renpy\.curry|(?:functools\.)?partial)[ \t]*\([ \t]*(?:ADV|NVL)?Character\b'
+    r'|(?:ADV|NVL)?Character[ \t]*(?:#.*)?$)'
+    r'|class[ \t]+(?P<c>\w+)[ \t]*\([^)]*Character\b)')
+_RE_DEF = re.compile(r'^([ \t]*)def[ \t]+(\w+)[ \t]*\(')
+_RE_RETURN_CHARACTER = re.compile(r'^[ \t]+return[ \t]+(?:ADV|NVL)?Character[ \t]*\(')
+
+
+def _aliases_in(text):
+    names = set()
+    func = None   # (отступ, имя) функции, внутри которой идём
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if func and len(line) - len(line.lstrip()) <= func[0]:
+            func = None
+        d = _RE_DEF.match(line)
+        if d:
+            func = (len(d.group(1)), d.group(2))
+        elif func and _RE_RETURN_CHARACTER.match(line):
+            names.add(func[1])
+        else:
+            m = _RE_ALIAS.match(line)
+            if m:
+                names.add(m.group("a") or m.group("c"))
+    return names
+
+
+def find_aliases(game_dir):
+    names = set()
+    for path in _iter_source_rpy_files(game_dir):
+        try:
+            with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
+                names |= _aliases_in(f.read())
+        except Exception:
+            continue
+    return names
+
+
+def _parse_character_defs(text, aliases=()):
     """Все определения персонажей с ЗАДАННЫМ строкой именем в тексте файла.
     Элемент: code, name (как в файле, внутри кавычек), quote (какими кавычками
     записано имя), wrapped (имя обёрнуто в _()), name_span (начало, конец имени
@@ -133,6 +179,9 @@ def _parse_character_defs(text):
     пропускаются."""
     result = []
     for m in _RE_CHARACTER_START.finditer(text):
+        # Всё, что объявлено в пространстве имён character., — персонаж.
+        if not (m.group("ns") or m.group("func") in _CHARACTER_FUNCS or m.group("func") in aliases):
+            continue
         open_idx = m.end() - 1
         close_idx = _find_call_end(text, open_idx)
         if close_idx is None:
@@ -146,6 +195,7 @@ def _parse_character_defs(text):
         if rest and rest[0] not in ",#":
             continue                      # например "A" + "B" — не просто строка
         fm = _RE_WHO_FONT.search(args, nm.end())
+        wfm = _RE_WHAT_FONT.search(args, nm.end())
         result.append({
             "dynamic": bool(_RE_DYNAMIC.search(args, nm.end())),
             "code": m.group("code"),
@@ -155,6 +205,8 @@ def _parse_character_defs(text):
             "name_span": (base + nm.start("name"), base + nm.end("name")),
             "who_font": fm.group("font") if fm else None,
             "font_span": (base + fm.start("font"), base + fm.end("font")) if fm else None,
+            "what_font": wfm.group("font") if wfm else None,
+            "what_font_span": (base + wfm.start("font"), base + wfm.end("font")) if wfm else None,
             "line": text.count("\n", 0, m.start()) + 1,
         })
     return result
@@ -203,13 +255,14 @@ def scan_character_names(game_dir):
     dict {код: имя}. Первое найденное определение кода побеждает (если
     он почему-то объявлен в нескольких местах)."""
     result = {}
+    aliases = find_aliases(game_dir)
     for path in _iter_source_rpy_files(game_dir):
         try:
             with open(path, "r", encoding="utf-8", errors="replace") as f:
                 text = f.read()
         except Exception:
             continue
-        for d in _parse_character_defs(text):
+        for d in _parse_character_defs(text, aliases):
             name = _plain_name(d["name"])
             if d["dynamic"] or "[" in name:
                 name = PLAYER_PLACEHOLDER
@@ -304,6 +357,7 @@ _RE_NAME_ENTRY_HEADER = re.compile(
 _RE_NAME_OLD = re.compile(r'^\s*old\s+"((?:\\.|[^"\\])*)"\s*$')
 _RE_NAME_NEW = re.compile(r'^\s*new\s+"((?:\\.|[^"\\])*)"\s*$')
 _RE_NAME_WHO_FONT_LINE = re.compile(r'^\s*who_font=(.+?)\s*$')
+_RE_NAME_WHAT_FONT_LINE = re.compile(r'^\s*what_font=(.+?)\s*$')
 
 
 def _scan_character_definitions(game_dir):
@@ -314,6 +368,7 @@ def _scan_character_definitions(game_dir):
     Character(None) и имена со вставкой переменной ("[...]") — там нечего
     подставлять в игру вместо фиксированного текста."""
     result = []
+    aliases = find_aliases(game_dir)
     for path in _iter_source_rpy_files(game_dir):
         try:
             with open(path, "r", encoding="utf-8", errors="replace") as f:
@@ -321,13 +376,14 @@ def _scan_character_definitions(game_dir):
         except Exception:
             continue
         rel = os.path.relpath(path, game_dir).replace(os.sep, "/")
-        for d in _parse_character_defs(text):
+        for d in _parse_character_defs(text, aliases):
             if d["dynamic"] or "[" in d["name"]:
                 continue  # динамическое имя — фиксированного текста для подмены нет
             result.append({
                 "code": d["code"],
                 "name": _convert_quote(d["name"], d["quote"], '"'),
                 "who_font": d["who_font"],
+                "what_font": d["what_font"],
                 "file": rel,
                 "line": d["line"],
                 "wrapped": d["wrapped"],
@@ -338,13 +394,14 @@ def _scan_character_definitions(game_dir):
 def dynamic_codes(game_dir):
     """Коды персонажей с dynamic=True (имя — выражение, а не текст)."""
     codes = set()
+    aliases = find_aliases(game_dir)
     for path in _iter_source_rpy_files(game_dir):
         try:
             with open(path, "r", encoding="utf-8", errors="replace") as f:
                 text = f.read()
         except Exception:
             continue
-        for d in _parse_character_defs(text):
+        for d in _parse_character_defs(text, aliases):
             if d["dynamic"]:
                 codes.add(d["code"])
     return codes
@@ -375,7 +432,135 @@ def _drop_entries(names_path, codes):
     return removed
 
 
+_RE_STRING_ORIGIN = re.compile(r'^\s*#\s*(?:game/)?(.+?\.rpym?):(\d+)\s*$')
+
+
+def keep_names_original(game_dir, lang_dir, names_path, log=None):
+    """Имя вида _("Aaron") Ren'Py кладёт ещё и в обычные строки old/new — тогда оно
+    переводилось бы всегда. Такие строки оставляются равными оригиналу («перевод не
+    требуется»), а имя меняется только галочкой. Уже сделанный перевод переносится
+    в файл имён."""
+    import editor_store   # отложенно: editor_store сам импортирует этот модуль
+    log = log or (lambda msg: None)
+    wrapped = {(d["file"], d["line"]): d["code"]
+               for d in _scan_character_definitions(game_dir) if d["wrapped"]}
+    if not wrapped or not os.path.isdir(lang_dir):
+        return
+    known = editor_store.load_skip(lang_dir)
+    items, carried = {}, {}
+    for root, _dirs, files in os.walk(lang_dir):
+        for filename in files:
+            if not filename.lower().endswith(".rpy"):
+                continue
+            path = os.path.join(root, filename)
+            rel = editor_store.rel_of(lang_dir, path)
+            with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
+                lines = f.read().split("\n")
+            code = None
+            for i, line in enumerate(lines):
+                origin = _RE_STRING_ORIGIN.match(line)
+                if origin:
+                    code = wrapped.get((origin.group(1), int(origin.group(2))))
+                    continue
+                old = _RE_NAME_OLD.match(line.rstrip("\r"))
+                if old and code and i + 1 < len(lines):
+                    new = _RE_NAME_NEW.match(lines[i + 1].rstrip("\r"))
+                    key = "s:" + old.group(1)
+                    if new and key not in known.get(rel, ()):
+                        items.setdefault(rel, set()).add(key)
+                        if new.group(1) and new.group(1) != old.group(1):
+                            carried[code] = new.group(1)
+    if carried and os.path.isfile(names_path):
+        with open(names_path, "r", encoding="utf-8", newline="") as f:
+            lines = f.read().split("\n")
+        code = old = None
+        for i, line in enumerate(lines):
+            header = _RE_NAME_ENTRY_HEADER.match(line.rstrip("\r"))
+            if header:
+                code = header.group("code")
+            m_old = _RE_NAME_OLD.match(line.rstrip("\r"))
+            if m_old:
+                old = m_old.group(1)
+            m_new = _RE_NAME_NEW.match(line.rstrip("\r"))
+            if m_new and code in carried and m_new.group(1) == old:
+                lines[i] = 'new "{0}"'.format(carried[code]) + ("\r" if line.endswith("\r") else "")
+        with open(names_path, "w", encoding="utf-8", newline="") as f:
+            f.write("\n".join(lines))
+    if items:
+        count = editor_store.mark_skip(lang_dir, items, log=log)
+        log(tr("Имена персонажей убраны из обычных строк перевода: {0} (ими управляет галочка).")
+            .format(count))
+
+
 def update_character_names_file(game_dir, names_path, log=None):
+    added = _update_names(game_dir, names_path, log=log)
+    update_character_font_metadata(game_dir, names_path, log=log)
+    keep_names_original(game_dir, os.path.dirname(names_path), names_path, log=log)
+    return added
+
+
+def update_character_font_metadata(game_dir, names_path, log=None):
+    """Дополняет старый файл имён исходными what_font для уже существующих
+    записей. Переводы old/new и остальные метаданные не меняются. Вызывается
+    также перед применением галочки, чтобы старые проекты могли восстановить
+    оригинальные шрифты реплик после отключения локализации.
+
+    Возвращает количество добавленных строк what_font=.
+    """
+    log = log or (lambda msg: None)
+    if not os.path.isfile(names_path):
+        return 0
+
+    definitions = {}
+    for d in _scan_character_definitions(game_dir):
+        definitions.setdefault(d["code"], d)
+    if not definitions:
+        return 0
+
+    with open(names_path, "r", encoding="utf-8", newline="") as f:
+        lines = f.read().splitlines(keepends=True)
+
+    newline = "\r\n" if any(line.endswith("\r\n") for line in lines) else "\n"
+    out = []
+    added = 0
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        out.append(line)
+        header = _RE_NAME_ENTRY_HEADER.match(line.rstrip("\r\n"))
+        if not header:
+            i += 1
+            continue
+
+        code = header.group("code")
+        j = i + 1
+        block = []
+        while j < len(lines) and lines[j].strip():
+            block.append(lines[j])
+            j += 1
+
+        has_what_font = any(
+            _RE_NAME_WHAT_FONT_LINE.match(item.rstrip("\r\n"))
+            for item in block
+        )
+        definition = definitions.get(code)
+        if not has_what_font and definition and definition.get("what_font"):
+            if block and not block[-1].endswith(("\n", "\r")):
+                block[-1] += newline
+            block.append("what_font={0}{1}".format(definition["what_font"], newline))
+            added += 1
+
+        out.extend(block)
+        i = j
+
+    if added:
+        with open(names_path, "w", encoding="utf-8", newline="") as f:
+            f.write("".join(out))
+        log(tr("В файл имён добавлены исходные шрифты реплик (what_font): {0}.").format(added))
+    return added
+
+
+def _update_names(game_dir, names_path, log=None):
     """Сканирует game_dir на определения персонажей и ДОПИСЫВАЕТ в
     names_path только те коды, которых там ещё нет — уже существующие
     записи не трогает вообще, даже если сейчас в исходниках лежит уже
@@ -414,6 +599,8 @@ def update_character_names_file(game_dir, names_path, log=None):
         chunk.append('new "{0}"'.format(d["name"]))
         if d["who_font"]:
             chunk.append("who_font={0}".format(d["who_font"]))
+        if d["what_font"]:
+            chunk.append("what_font={0}".format(d["what_font"]))
         chunk.append("")
 
     os.makedirs(os.path.dirname(names_path), exist_ok=True)
@@ -443,30 +630,34 @@ def parse_names_file(names_path):
             i += 1
             continue
         code, file_rel, line_no = m.group("code"), m.group("file"), int(m.group("line"))
-        old = new = who_font = None
+        old = new = who_font = what_font = None
         j = i + 1
         while j < n and lines[j].strip():
             mo = _RE_NAME_OLD.match(lines[j])
             mn = _RE_NAME_NEW.match(lines[j])
             mf = _RE_NAME_WHO_FONT_LINE.match(lines[j])
+            mwf = _RE_NAME_WHAT_FONT_LINE.match(lines[j])
             if mo:
                 old = mo.group(1)
             elif mn:
                 new = mn.group(1)
             elif mf:
                 who_font = mf.group(1)
+            elif mwf:
+                what_font = mwf.group(1)
             j += 1
         if old is not None:
             entries.append({
                 "code": code, "file": file_rel, "line": line_no,
                 "old": old, "new": new if new is not None else old,
                 "who_font": who_font,
+                "what_font": what_font,
             })
         i = j
     return entries
 
 
-def _patch_character_line(path, code, new_name, new_who_font, log):
+def _patch_character_line(path, code, new_name, new_who_font, new_what_font, log, aliases=()):
     """Заново находит определение персонажа по коду (не по сохранённому номеру
     строки — файл мог измениться) и подменяет в нём имя (первый строковый
     аргумент, в том числе внутри _("...")) и, если new_who_font не None,
@@ -481,7 +672,7 @@ def _patch_character_line(path, code, new_name, new_who_font, log):
         return False
 
     found = None
-    for d in _parse_character_defs(text):
+    for d in _parse_character_defs(text, aliases):
         if d["code"] == code:
             found = d
             break
@@ -493,6 +684,8 @@ def _patch_character_line(path, code, new_name, new_who_font, log):
               _convert_quote(new_name, '"', found["quote"]))]
     if new_who_font is not None and found["font_span"]:
         edits.append((found["font_span"][0], found["font_span"][1], new_who_font))
+    if new_what_font is not None and found["what_font_span"]:
+        edits.append((found["what_font_span"][0], found["what_font_span"][1], new_what_font))
 
     new_text = text
     for start, end, value in sorted(edits, reverse=True):
@@ -521,7 +714,7 @@ def _patch_character_line(path, code, new_name, new_who_font, log):
     return True
 
 
-def apply_character_names(game_dir, entries, use_translated, light_font_rel=None, log=None):
+def apply_character_names(game_dir, entries, use_translated, light_font_rel=None, log=None, regular_font_rel=None):
     """Применяет (use_translated=True) или откатывает (False) подмену
     имён персонажей и, где был задан свой шрифт (who_font), — шрифта
     для этого конкретного имени. entries — результат parse_names_file().
@@ -545,7 +738,9 @@ def apply_character_names(game_dir, entries, use_translated, light_font_rel=None
     log = log or (lambda msg: None)
     stats = {"changed": 0, "untranslated": 0}
     warned_no_light_font = False
+    warned_no_regular_font = False
     skip_codes = dynamic_codes(game_dir)
+    aliases = find_aliases(game_dir)
     skipped = [e["code"] for e in entries if e["code"] in skip_codes]
     if skipped:
         log(tr("Динамические имена (dynamic=True) не подменяются: {0}.").format(", ".join(skipped)))
@@ -579,6 +774,21 @@ def apply_character_names(game_dir, entries, use_translated, light_font_rel=None
             else:
                 target_who_font = e["who_font"]
 
+        target_what_font = None
+        if e.get("what_font"):
+            if use_translated:
+                if regular_font_rel:
+                    target_what_font = regular_font_rel
+                elif not warned_no_regular_font:
+                    log(
+                        tr("Шрифт *-Regular.ttf/.otf не найден в папке fonts — "
+                           "индивидуальные шрифты реплик персонажей (what_font) "
+                           "не будут заменены.")
+                    )
+                    warned_no_regular_font = True
+            else:
+                target_what_font = e["what_font"]
+
         if use_translated and not is_translated:
             stats["untranslated"] += 1
             log(
@@ -587,7 +797,7 @@ def apply_character_names(game_dir, entries, use_translated, light_font_rel=None
             )
 
         path = os.path.join(game_dir, *e["file"].split("/"))
-        if _patch_character_line(path, code, target_name, target_who_font, log):
+        if _patch_character_line(path, code, target_name, target_who_font, target_what_font, log, aliases):
             stats["changed"] += 1
 
     return stats

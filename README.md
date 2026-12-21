@@ -18,11 +18,13 @@
 
 ---
 
+Have you ever wanted to play a visual novel built on the Ren'Py engine, only to discover that the language you need is missing?
+
 RenPy-Translator\_BB is a multifunctional program for preparing and localizing games built with the Ren'Py engine using offline and online translators.
 
 RenPy-Translator\_BB supports local neural language models through a local `llama.cpp` server, the local LibreTranslate dictionary, and the online Google Translate and DeepL translation services.
 
-The program automates several localization steps: extracting `.rpa` game archives, decompiling `.rpyc` scripts, fixing syntax damaged during decompilation, creating Ren'Py translation files, translating text (screens, dialogue, and character names), and adding fonts that support the target language. It also includes a game save editor.
+This program automates several stages of the localization process: unpacking `.rpa` game archives, decompiling `.rpyc` scripts, fixing syntax errors introduced during decompilation, generating Ren'Py translation files, translating text (including UI screens, dialogue, and character names), and integrating fonts that support the target language. It also includes a module for editing game save files. Previously, this process required downloading and installing multiple separate tools from various sources, running each one individually, figuring out its specific function and expected output, troubleshooting errors (often with no clear solution), and manually translating everything via online translation services—which frequently yielded mediocre results. I have consolidated all these steps into a single interface, ensuring the tools work together seamlessly. Simply follow the guide below, and you will be able to translate any game built on the Ren'Py engine with just a few clicks.
 
 > [!NOTE]
 > Languages supported in the current version: **English, Russian, Ukrainian, German, French, Spanish, Italian, Polish, Portuguese, Chinese, Japanese, Korean, Turkish, Arabic, Hindi, Indonesian, and Vietnamese.**
@@ -99,15 +101,15 @@ Translation can be performed offline or online using one of the following transl
 
 ---
 
-## How the Program Works
+## How to use the program
 
-The main workflow is as follows (click on the image to enlarge):
+The main workflow in two images (click on an image to enlarge):
 
 <p align="center">
   <img src="RenPy-Translator_BB/images/wizard.png" width="350" alt="Wizard"> -> <img src="RenPy-Translator_BB/images/main.png" width="450" alt="Main-Window">
 </p>
 
-0. Launch the program, check Ren'Py SDK versions 7 and 8, choose a translator according to the recommendations, and confirm the download.
+0. Launch the program, check the box for Ren'Py SDK 7 or 8 (depending on the game—you can check the version in the game's settings menu; alternatively, you can select both SDKs if you intend to translate other games as well), and choose the translation engine based on the recommendations provided. Confirm the download.
 1. Select the game folder in the program window.
 2. Click «Prepare Game (extract .rpa / .rpyc)».
 3. Select the source and target languages.
@@ -116,6 +118,67 @@ The main workflow is as follows (click on the image to enlarge):
 6. Click «Start Translation».
 7. Once translation is complete, click «Update Fonts, Enable Language» (if you also want translated names, check «Apply Localized Names»).
 8. Launch the game, open Settings, and enable the desired language (a new option will be available).
+
+Basic workflow, step-by-step (click on an image to enlarge):
+
+### 0. Initial Launch and Installation
+<p align="center">
+  <img src="RenPy-Translator_BB/images/wizard.png" width="450" ​​alt="wizard">
+</p>
+1. Extract the program archive into a separate folder.
+2. Run `RenPy_Translator.bat`.
+3. Follow the instructions in the "Installation Wizard" that appears: select the required components and agree to their installation.
+
+### 1. Select a Game
+<p align="center">
+  <img src="RenPy-Translator_BB/images/step1.png" width="450" ​​alt="step1">
+</p>
+1. In the «Game Folder» field, click «Browse…».
+2. Select the game's root folder.
+
+### 2. Prepare the Game for Localization
+<p align="center">
+  <img src="RenPy-Translator_BB/images/step2.png" width="450" ​​alt="step2">
+</p>
+1. Click «Prepare game (unpack .rpa / .rpyc files)" and confirm the download of the `unrpyc` tool.
+2. The «Delete packed .rpa files» button is an optional cleanup step—use it **only after unpacking**. This is recommended to free up disk space (these files are no longer needed for translation or for the game to function).
+
+### 3. Create Localization Files
+<p align="center">
+  <img src="RenPy-Translator_BB/images/step3.png" width="450" ​​alt="step3">
+</p>
+0. Ensure that the game version and the SDK version are compatible: the initial digits should match, and the SDK version should not be lower than the game version.
+1. Select the «Original Language» — the language of the game.
+2. Select the «Target Language» — the language into which the game will be translated.
+3. Click the «Generate translation files" button. If an error occurs, or if the SDK returns an empty result for any reason, use the «Experimental — create without SDK» option as a fallback.
+
+### 4. Select and configure the translator
+<p align="center">
+  <img src="RenPy-Translator_BB/images/step4.png" width="800" alt="step4">
+</p>
+This section covers the setup process specifically for the TranslateGemma and Gemma 4 translators. The process for other translators is identical, with the exception that the second step (configuration) is skipped.
+1. From the «Translator» dropdown menu, select either Gemma 4 or TranslateGemma.
+2. Specify the path to your `llama.cpp` installation and the path to the `.gguf` model file. If you used the "Installation Wizard," these paths will be filled in automatically.
+3. Adjust the translator settings. It is recommended to keep the default values.
+4. Launch the translator and wait for a confirmation message in the window that appears, indicating that it has started successfully (see the next step, point 1 — "Running on http://...:...").
+5. Click the "Check translator" button. If everything is set up correctly, a success message will appear; otherwise, the program will indicate what went wrong.
+
+### 5. Start the translation
+<p align="center">
+  <img src="RenPy-Translator_BB/images/step5.png" width="450" ​​alt="step5">
+</p>
+1. Ensure that the local server is running (if you have selected LibreTranslate or a neural network-based translator) — the command line interface should display a line stating "Running on http://...:...".
+2. Ensure the «Use translation cache» checkbox is selected, then click the «Start translation» button.
+
+### 6. After translation
+<p align="center">
+  <img src="RenPy-Translator_BB/images/step6.png" width="450" ​​alt="step6">
+</p>
+Once the translation is complete (a corresponding message will appear in the log), use the following features:
+
+1. Select the font you wish to add to the game from the drop-down menu (you can choose a font from the program's folder or one installed on your Windows system).
+2. Click the «Update fonts, enable language" button; this will add the font to the game and include a new language-selection option in the game's settings menu. You **must** click this button; otherwise, the translation will not appear in the game.
+3. «Apply localized names» checkbox (optional): check this box if you want character names to be translated in addition to the text itself; unchecking it will restore the original names.
 
 ---
 
@@ -464,8 +527,10 @@ After translation is complete, be sure to click «Update Fonts, Enable Language�
 
 1. Copies a set of fonts from the program's `game/fonts` folder into the selected game.
 2. Backs up the editable `gui.rpy` and `screens.rpy` files to the game's root folder.
-3. Adds settings to the game's `game/gui.rpy` file to apply the copied fonts in the game.
-4. Adds a language selection item to the Settings menu in the game's `game/screens.rpy` file.
+3. Adds settings to the game file `game/gui.rpy` that apply the copied fonts to the game (the file path may vary).
+4. Adds a language selection option to the settings menu in the game file `game/screens.rpy` (the file path may vary).
+
+Before doing this, select one of the fonts from the drop-down list below the button; this font will then be transferred into the game.
 
 > [!IMPORTANT]
 > If an error occurs, or if you need to revert these changes for any reason, go to the game folder. You will find an archive named `_translator_backup_gui_screens.zip`, extract it into the game root folder and confirm replacement of the files. A more detailed instruction file, `_translator_backup_README.txt`, will also be there.
@@ -482,6 +547,10 @@ The program identifies fonts by the `*-Regular` and `*-Bold` suffixes. The `*-Li
 ---
 
 ## Translation Editor
+
+<p align="center">
+  <img src="RenPy-Translator_BB/images/lines.png" width="800" alt="lines">
+</p>
 
 The «Translation Editor» tab opens a table containing problematic lines in the selected localization. After translating a game, the program may report untranslated lines, lines with suspicious lengths, missing placeholders, and other issues. This tab is intended for manually fixing lines if you want to review and adjust translations that were not handled automatically before playing the game. Manual edits are placed in a separate tab and protected from being translated again.
 
@@ -518,7 +587,9 @@ An option for cases where there are a great many lines, and you either can’t b
 
 ## Log, Cache, and Saving Settings
 
-![Logs](RenPy-Translator_BB/images/logs.png)
+<p align="center">
+  <img src="RenPy-Translator_BB/images/logs.png" width="500" alt="logs">
+</p>
 
 ### Log
 
@@ -547,7 +618,9 @@ Launch it using the «Save Editor» button at the top of the main program window
 
 ### Editor Window
 
-![Save-editor](RenPy-Translator_BB/images/editor.png)
+<p align="center">
+  <img src="RenPy-Translator_BB/images/editor.png" width="500" alt="editor">
+</p>
 
 At the top are two fields for searching by variable name and value to find a specific entry. The «Hide internal (_name) variables» checkbox hides technical variables that are usually not needed for editing.
 

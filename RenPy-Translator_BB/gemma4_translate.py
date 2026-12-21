@@ -30,7 +30,7 @@ DEFAULT_URL = "http://127.0.0.1:8080"
 DEFAULT_NGL = "auto"
 DEFAULT_NP = 1
 DEFAULT_CTX = 2048
-DEFAULT_N_PREDICT = 256
+DEFAULT_N_PREDICT = 512
 DEFAULT_MTP = 1      # предлагаемых токенов MTP (0 — без MTP)
 
 EXTRA_SERVER_ARGS = ["--jinja", "--reasoning", "off"]

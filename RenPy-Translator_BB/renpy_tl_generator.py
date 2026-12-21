@@ -24,6 +24,8 @@ from pathlib import Path
 import re
 from typing import Iterable
 
+import renpy_sdk
+
 
 # A Ren'Py string literal on one physical source line.  Escapes are retained
 # verbatim: the generated translation file must mirror the source spelling.
@@ -68,6 +70,7 @@ class Dialogue:
     label: str | None
     code: str
     identifier: str
+    prefix: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -168,7 +171,7 @@ def _is_probable_say(line: str) -> tuple[str, str] | None:
     return code, match.group('quoted')
 
 
-def _scan_file(path: Path, used_ids: set[str]) -> tuple[list[Dialogue], list[StringEntry], list[int]]:
+def _scan_file(path: Path, used_ids: set[str], hash_all: bool = True) -> tuple[list[Dialogue], list[StringEntry], list[int]]:
     """Collect the safe Ren'Py 8 subset from a decoded source file."""
     text = path.read_text(encoding='utf-8-sig')
     label: str | None = None
@@ -183,6 +186,7 @@ def _scan_file(path: Path, used_ids: set[str]) -> tuple[list[Dialogue], list[Str
     triple_start: int | None = None
     triple_lines: list[str] = []
     initial_preamble = True
+    prefix: list[str] = []   # voice / nvl clear перед репликой
 
     for line_no, raw in enumerate(source_lines, 1):
         stripped = raw.strip()
@@ -222,6 +226,10 @@ def _scan_file(path: Path, used_ids: set[str]) -> tuple[list[Dialogue], list[Str
         if not stripped or stripped.startswith('#'):
             continue
         initial_preamble = False
+        if non_dialogue_indent is None and re.match(r'(voice\s|nvl\s+clear\b)', stripped):
+            prefix.append(_strip_comment(stripped))
+            continue
+        block_prefix, prefix = tuple(prefix), []
         label_match = _RE_LABEL.match(raw)
         if label_match:
             # Labels are top-level statements. If a preceding screen/style or
@@ -276,7 +284,9 @@ def _scan_file(path: Path, used_ids: set[str]) -> tuple[list[Dialogue], list[Str
             # label. Outside labels it is commonly data in an init/python
             # block, and treating it as dialogue would create a broken tl file.
             if label is not None or not code.startswith('"'):
-                dialogues.append(Dialogue(line_no, label, code, dialogue_identifier(label, code, used_ids)))
+                hashed = '\r\n'.join(block_prefix + (code,)) if hash_all else code
+                dialogues.append(Dialogue(line_no, label, code,
+                                          dialogue_identifier(label, hashed, used_ids), block_prefix))
             continue
 
         # Menu captions are string translations.  Ren'Py stores only the
@@ -354,8 +364,8 @@ def _write_translation_file(path: Path, language: str, source_relative: Path,
             '# game/{}:{}'.format(source_relative.as_posix(), item.line),
             'translate {} {}:'.format(language, item.identifier),
             '',
-            '    # {}'.format(item.code),
-            '    {}'.format(item.code),
+            *('    # {}'.format(code) for code in item.prefix + (item.code,)),
+            *('    {}'.format(code) for code in item.prefix + (item.code,)),
             '',
         ))
         dialogue_count += 1
@@ -403,12 +413,14 @@ def generate(game_dir: str | Path, language: str, output_dir: str | Path) -> Gen
         raise FileExistsError('Папка результата уже существует: {}'.format(output))
 
     report = GenerationReport(game, output)
+    version, _source = renpy_sdk.detect_game_version(str(game))
+    hash_all = not version or tuple(version) < (8, 5, 1)
     used_ids: set[str] = set()
     seen_strings: set[str] = set()
     for relative in _relative_source_paths(game):
         source = game / relative
         try:
-            dialogues, strings, skipped = _scan_file(source, used_ids)
+            dialogues, strings, skipped = _scan_file(source, used_ids, hash_all)
         except UnicodeDecodeError:
             report.skipped_sources.append(source)
             report.warnings.append('Не удалось прочитать UTF-8 файл: {}'.format(relative.as_posix()))
@@ -504,6 +516,8 @@ def generate_for_files(game_dir: str | Path, language: str, relative_files: Iter
         raise ValueError('Папка перевода должна лежать внутри game: {}'.format(tl))
 
     report = GenerationReport(game, tl)
+    version, _source = renpy_sdk.detect_game_version(str(game))
+    hash_all = not version or tuple(version) < (8, 5, 1)
     used_ids: set[str] = set()
     seen_strings: set[str] = set()
     if tl.is_dir():
@@ -529,7 +543,7 @@ def generate_for_files(game_dir: str | Path, language: str, relative_files: Iter
                 destination.relative_to(game).as_posix()))
             continue
         try:
-            dialogues, strings, skipped = _scan_file(source, used_ids)
+            dialogues, strings, skipped = _scan_file(source, used_ids, hash_all)
         except UnicodeDecodeError:
             report.skipped_sources.append(source)
             report.warnings.append('Не удалось прочитать UTF-8 файл: {}'.format(relative.as_posix()))

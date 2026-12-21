@@ -7,9 +7,11 @@
 1) папка game рядом с программой (в ней game/fonts/...) копируется в
    папку игры с сохранением структуры;
 2) в конец game/gui.rpy добавляется блок «translate <язык> python:», в
-   котором для этого языка переопределяются шрифты интерфейса;
-3) в screen preferences() (game/screens.rpy) сразу после блока с
-   «Rollback Side» добавляется блок выбора языка.
+   котором для этого языка переопределяются шрифты интерфейса. Если gui.rpy
+   нет (или их несколько) — тот же блок пишется в отдельный game/fonts.rpy;
+3) в screen preferences() добавляется выбор языка. Файл с этим экраном
+   ищется динамически: сначала screens.rpy где угодно в game/, а если его
+   нет — по строке «screen preferences(» внутри всех остальных .rpy.
 
 Правки текста вынесены в отдельные функции, которые работают только со
 строками и не трогают диск, — так их можно проверять отдельно. Обе
@@ -25,6 +27,8 @@ import re
 import shutil
 import time
 import zipfile
+
+import user_fonts
 
 # Раньше шрифты были зашиты жёстко (4_LXGWWenKaiTC-Regular/-Bold) — теперь
 # программа сама находит нужную пару файлов по универсальному суффиксу
@@ -164,21 +168,53 @@ def _leading_ws(line):
 # ---------------------------------------------------------------------------
 
 def font_block_lines(lang, regular_font, bold_font):
+    """Возвращает translate-python блок со шрифтами всех стандартных
+    текстовых типов нового GUI Ren'Py, а также со старыми именами
+    переменных для совместимости с устаревшими GUI.
+
+    Regular используется для основного текста и второстепенного интерфейса;
+    Bold — для имён персонажей, заголовков и основных кнопок действий.
+    DejaVuSans остаётся для glyph_font: Ren'Py включает его в игру, а он
+    предназначен для служебных символов вроде стрелок индикатора пропуска.
+    """
     return [
         "translate {0} python:".format(lang),
         "",
+        # Основные виды текста.
         '    gui.text_font = "{0}"'.format(regular_font),
-        '    gui.button_text_font = "{0}"'.format(bold_font),
+        '    gui.dialogue_text_font = "{0}"'.format(regular_font),
         '    gui.name_text_font = "{0}"'.format(bold_font),
         '    gui.interface_text_font = "{0}"'.format(regular_font),
+        '    gui.system_font = "{0}"'.format(regular_font),
+        '    gui.glyph_font = "DejaVuSans.ttf"',
         "",
+        # Стандартные типы кнопок Ren'Py.
+        '    gui.button_text_font = "{0}"'.format(bold_font),
+        '    gui.choice_button_text_font = "{0}"'.format(bold_font),
+        '    gui.quick_button_text_font = "{0}"'.format(regular_font),
+        '    gui.navigation_button_text_font = "{0}"'.format(bold_font),
+        '    gui.page_button_text_font = "{0}"'.format(regular_font),
+        '    gui.slot_button_text_font = "{0}"'.format(regular_font),
+        '    gui.radio_button_text_font = "{0}"'.format(regular_font),
+        '    gui.check_button_text_font = "{0}"'.format(regular_font),
+        '    gui.test_button_text_font = "{0}"'.format(regular_font),
+        '    gui.help_button_text_font = "{0}"'.format(regular_font),
+        '    gui.confirm_button_text_font = "{0}"'.format(bold_font),
+        '    gui.nvl_button_text_font = "{0}"'.format(bold_font),
+        "",
+        # Остальные стандартные типы текста.
+        '    gui.input_text_font = "{0}"'.format(regular_font),
+        '    gui.input_prompt_text_font = "{0}"'.format(regular_font),
+        '    gui.label_text_font = "{0}"'.format(bold_font),
+        '    gui.prompt_text_font = "{0}"'.format(regular_font),
+        '    gui.notify_text_font = "{0}"'.format(regular_font),
+        "",
+        # Старые названия и дополнительные переменные старых GUI.
         '    gui.default_font = "{0}"'.format(regular_font),
         '    gui.name_font = "{0}"'.format(bold_font),
         '    gui.credit_font = "{0}"'.format(regular_font),
         '    gui.main_menu_button_text_font = "{0}"'.format(regular_font),
         '    gui.interface_font = "{0}"'.format(regular_font),
-        "",
-        '    gui.choice_button_text_font = "{0}"'.format(bold_font),
     ]
 
 
@@ -187,7 +223,7 @@ def patch_gui_text(text, lang, regular_font, bold_font):
     Возвращает (статус, новый_текст). ALREADY — блок для этого языка
     уже есть (свой, добавленный ранее или вручную)."""
     if re.search(r'(?m)^translate\s+{0}\s+python\s*:'.format(re.escape(lang)), text):
-        return ALREADY, text
+        return _replace_own_font_block(text, lang, regular_font, bold_font)
     nl = detect_newline(text)
     if text and not text.endswith(("\n", "\r")):
         text += nl
@@ -195,6 +231,88 @@ def patch_gui_text(text, lang, regular_font, bold_font):
     if text and not re.search(r'(?:\r?\n)[ \t]*\r?\n\Z', text):
         text += nl
     return DONE, text + nl.join(font_block_lines(lang, regular_font, bold_font)) + nl
+
+
+def _replace_own_font_block(text, lang, regular_font, bold_font):
+    """Меняет шрифты в блоке, добавленном программой раньше. Блок, где есть что-то
+    кроме присваивания шрифтов (написан вручную или самой игрой), не трогается."""
+    pattern = (r'(?m)^translate[ \t]+{0}[ \t]+python[ \t]*:[ \t]*\r?\n'
+               r'(?:(?:[ \t]+gui\.\w*font[ \t]*=[ \t]*"[^"\r\n]*")?[ \t]*(?:\r?\n|\Z))+'
+               ).format(re.escape(lang))
+    m = re.search(pattern, text)
+    if not m or re.match(r'[ \t]+\S', text[m.end():]):
+        return ALREADY, text
+    nl = detect_newline(text)
+    old = m.group(0)
+    tail = old[len(old.rstrip()):]
+    new = nl.join(font_block_lines(lang, regular_font, bold_font)) + tail
+    if new == old:
+        return ALREADY, text
+    return DONE, text[:m.start()] + new + text[m.end():]
+
+
+def copy_user_font(files, game_dir):
+    """Копирует выбранный шрифт в game/fonts. files: {начертание: (путь, номер в ttc)}.
+    Возвращает (regular, bold, light) — пути для gui.rpy."""
+    target = os.path.join(game_dir, "fonts")
+    os.makedirs(target, exist_ok=True)
+    rel = {}
+    for style, face in files.items():
+        shutil.copy2(face[0], os.path.join(target, os.path.basename(face[0])))
+        font_dir = os.path.dirname(face[0])
+        for fname in os.listdir(font_dir):
+            if fname.lower().startswith("ofl") and fname.lower().endswith(".txt"):
+                shutil.copy2(os.path.join(font_dir, fname), target)
+        rel[style] = user_fonts.game_name(face)
+    regular = rel.get("regular") or rel.get("bold") or rel.get("light")
+    return regular, rel.get("bold") or regular, rel.get("light") or regular
+
+
+# Переносы строк для японского и корейского, направление письма для арабского.
+_LANGUAGE_SETTINGS = {
+    "ja": ["translate ja style default:", '    language "japanese-strict"'],
+    "ko": ["translate ko style default:", '    language "korean-with-spaces"'],
+    "ar": [
+        "init 999 python:",
+        "    _tbb_rtl_default = config.rtl",
+        "",
+        "    def _tbb_rtl():",
+        '        is_ar = (_preferences.language == "ar")',
+        "        config.rtl = True if is_ar else _tbb_rtl_default",
+        "",
+        "    config.change_language_callbacks.append(_tbb_rtl)",
+        "    _tbb_rtl()",
+        "",
+        "translate ar style say_dialogue:",
+        "    text_align 1.0",
+        "    xanchor 1.0",
+        "    xpos (config.screen_width - gui.name_xpos)",
+        "    xfill True",
+        "",
+        "translate ar style say_thought:",
+        "    text_align 1.0",
+        "    xanchor 1.0",
+        "    xpos (config.screen_width - gui.name_xpos)",
+        "    xfill True",
+        "",
+        "translate ar style namebox:",
+        "    xanchor 1.0",
+        "    xpos (config.screen_width - gui.name_xpos)",
+        "",
+        "translate ar style say_label:",
+        "    xalign 1.0",
+    ],
+}
+
+
+def write_language_settings(game_dir, lang, log):
+    """Создаёт отдельный файл настроек языка (файлы самой игры не меняются)."""
+    lines = _LANGUAGE_SETTINGS.get(lang)
+    if not lines:
+        return
+    path = os.path.join(game_dir, "zz_translator_{0}.rpy".format(lang))
+    write_text(path, "\n".join(lines) + "\n")
+    log(tr("  Добавлены настройки языка: {0}.").format(path))
 
 
 # ---------------------------------------------------------------------------
@@ -425,6 +543,91 @@ def find_game_file(game_dir, filename):
     return matches[0]
 
 
+# Файл со шрифтами, который создаётся, если у игры нет (или не однозначно найден) gui.rpy.
+FONTS_FILENAME = "fonts.rpy"
+
+# Заголовок экрана настроек: "screen preferences():" в начале строки (допускаются
+# лишние пробелы и параметры/теги после скобки). Закомментированные и вложенные
+# строки не подходят — экран всегда объявляется без отступа.
+_RE_PREFERENCES_SCREEN_BYTES = re.compile(rb'(?m)^(?:\xef\xbb\xbf)?screen[ \t]+preferences[ \t]*\(')
+
+
+def _iter_rpy_files(game_dir):
+    """Все .rpy внутри game_dir, кроме game/tl (там переводы, а не исходники игры)."""
+    for root, dirs, files in os.walk(game_dir):
+        dirs[:] = [d for d in dirs if d.lower() != "tl"]
+        for name in files:
+            if name.lower().endswith(".rpy"):
+                yield os.path.join(root, name)
+
+
+def has_preferences_screen(path):
+    """True, если в файле объявлен screen preferences()."""
+    try:
+        with open(path, "rb") as f:
+            return bool(_RE_PREFERENCES_SCREEN_BYTES.search(f.read()))
+    except OSError:
+        return False
+
+
+def find_screens_file(game_dir, log=None):
+    """Ищет файл, в котором объявлен screen preferences() (меню настроек игры).
+
+    1. Файл screens.rpy где угодно внутри game_dir (кроме game/tl) — если в нём
+       действительно есть screen preferences().
+    2. Если такого нет (файл называется иначе, лежит в другой папке или экран
+       настроек вынесен отдельно) — поиск по содержимому всех остальных .rpy
+       игры: строка «screen preferences(...)» в начале строки.
+
+    Возвращает полный путь либо None (нигде не найдено). Бросает PatchTargetError,
+    если подходящих файлов несколько — программа не гадает, какой из них настоящий.
+    """
+    log = log or (lambda msg: None)
+    named = [p for p in _iter_rpy_files(game_dir)
+             if os.path.basename(p).lower() == "screens.rpy"]
+    named_ok = [p for p in named if has_preferences_screen(p)]
+    if len(named_ok) == 1:
+        return named_ok[0]
+    if len(named_ok) > 1:
+        raise PatchTargetError(
+            tr("Найдено несколько файлов с экраном preferences: {0}. Программа не может "
+               "сама угадать, какой из них настоящий — уберите лишний или добавьте выбор "
+               "языка в меню настроек вручную.").format(", ".join(named_ok))
+        )
+    if named:
+        log(tr("  Файл screens.rpy найден, но экрана preferences в нём нет — ищу по содержимому "
+               "остальных .rpy файлов игры..."))
+    else:
+        log(tr("  Файл screens.rpy не найден — ищу экран preferences по содержимому "
+               "всех .rpy файлов игры..."))
+    found = [p for p in _iter_rpy_files(game_dir)
+             if p not in named and has_preferences_screen(p)]
+    if not found:
+        return None
+    if len(found) > 1:
+        raise PatchTargetError(
+            tr("Найдено несколько файлов с экраном preferences: {0}. Программа не может "
+               "сама угадать, какой из них настоящий — уберите лишний или добавьте выбор "
+               "языка в меню настроек вручную.").format(", ".join(found))
+        )
+    return found[0]
+
+
+def find_font_target(game_dir):
+    """Куда прописывать шрифты: (путь, причина).
+    'gui'       — найден один gui.rpy, пишем в его конец;
+    'missing'   — gui.rpy нет, шрифты пойдут в game/fonts.rpy (создаётся при необходимости);
+    'ambiguous' — gui.rpy несколько, тоже используем game/fonts.rpy."""
+    fonts_path = os.path.join(game_dir, FONTS_FILENAME)
+    try:
+        gui_path = find_game_file(game_dir, "gui.rpy")
+    except PatchTargetError:
+        return fonts_path, "ambiguous"
+    if gui_path:
+        return gui_path, "gui"
+    return fonts_path, "missing"
+
+
 BACKUP_ZIP_NAME = "_translator_backup_gui_screens.zip"
 BACKUP_README_NAME = "_translator_backup_README.txt"
 
@@ -519,19 +722,22 @@ def restore_from_backup(root, path):
 
 
 def backup_originals(game_dir, log=None):
-    """Перед первой правкой кладёт в резервный архив (корень игры) исходные gui.rpy и
-    screens.rpy (см. backup_files()). Возвращает 'created' / 'exists' / 'nothing' / 'error'."""
+    """Перед первой правкой кладёт в резервный архив (корень игры) исходные gui.rpy, файл с
+    экраном настроек (обычно screens.rpy) и уже существующий fonts.rpy (см. backup_files()).
+    Возвращает 'created' / 'exists' / 'nothing' / 'error'."""
     log = log or (lambda msg: None)
     root = project_root_of(game_dir)
     files = []
-    for name in ("gui.rpy", "screens.rpy"):
-        try:
-            path = find_game_file(game_dir, name)
-        except PatchTargetError as e:
-            log(tr("  Резервная копия: {0}").format(e))
-            continue
-        if path:
-            files.append(path)
+    gui_path, _why = find_font_target(game_dir)
+    if os.path.isfile(gui_path):
+        files.append(gui_path)
+    try:
+        screens_path = find_screens_file(game_dir)
+    except PatchTargetError as e:
+        log(tr("  Резервная копия: {0}").format(e))
+        screens_path = None
+    if screens_path and screens_path not in files:
+        files.append(screens_path)
     if not files:
         log(tr("  Резервная копия: gui.rpy и screens.rpy не найдены — копировать нечего."))
         return "nothing"
@@ -545,7 +751,7 @@ def backup_originals(game_dir, log=None):
     return "created"
 
 
-def apply_all(bundle_dir, game_dir, lang, log=None):
+def apply_all(bundle_dir, game_dir, lang, log=None, user_font=None):
     """Выполняет все три шага. Пишет ход работы в log(msg). Возвращает
     словарь со статусом каждого шага: 'fonts', 'gui', 'screens' — одно
     из 'done' / 'already' / 'skipped' / 'error'."""
@@ -556,29 +762,30 @@ def apply_all(bundle_dir, game_dir, lang, log=None):
     # --- 0. определяем, какая пара файлов шрифта лежит в bundle_dir ----
     # (ищем по суффиксам "-Regular"/"-Bold" в имени файла — так это
     # работает для любого шрифта, а не только для одного зашитого).
-    try:
-        regular_font, bold_font = find_font_files(bundle_dir)
-    except FontsNotFoundError as e:
-        log(str(e))
-        return result
-    log(tr("Найдена пара шрифтов: {0} / {1}.").format(regular_font, bold_font))
-    # Light — необязательный запасной шрифт для имён персонажей со своим who_font;
-    # проверяется так же, как Regular/Bold (неоднозначность — ошибка, после
-    # копирования файл должен быть в игре), но его отсутствие в комплекте не ошибка.
-    try:
-        light_font = find_light_font(bundle_dir)
-    except FontsNotFoundError as e:
-        log(str(e))
-        return result
-    if light_font:
-        log(tr("Найден запасной шрифт (Light): {0}.").format(light_font))
-    else:
-        log(
-            tr("Запасной шрифт (*-Light.ttf/.otf) в папке {0} не найден — он "
-            "необязателен, но без него шрифты имён персонажей со своим who_font "
-            "не будут заменяться галочкой «Применить локализованные имена».")
-            .format(bundle_dir)
-        )
+    if not user_font:
+        try:
+            regular_font, bold_font = find_font_files(bundle_dir)
+        except FontsNotFoundError as e:
+            log(str(e))
+            return result
+        log(tr("Найдена пара шрифтов: {0} / {1}.").format(regular_font, bold_font))
+        # Light — необязательный запасной шрифт для имён персонажей со своим who_font;
+        # проверяется так же, как Regular/Bold (неоднозначность — ошибка, после
+        # копирования файл должен быть в игре), но его отсутствие в комплекте не ошибка.
+        try:
+            light_font = find_light_font(bundle_dir)
+        except FontsNotFoundError as e:
+            log(str(e))
+            return result
+        if light_font:
+            log(tr("Найден запасной шрифт (Light): {0}.").format(light_font))
+        else:
+            log(
+                tr("Запасной шрифт (*-Light.ttf/.otf) в папке {0} не найден — он "
+                "необязателен, но без него шрифты имён персонажей со своим who_font "
+                "не будут заменяться галочкой «Применить локализованные имена».")
+                .format(bundle_dir)
+            )
 
     # --- 0б. резервная копия gui.rpy / screens.rpy (до любых правок) -----
     log(tr("Резервная копия gui.rpy и screens.rpy..."))
@@ -587,12 +794,16 @@ def apply_all(bundle_dir, game_dir, lang, log=None):
     # --- 1. шрифты -----------------------------------------------------
     log(tr("1/3. Копирую шрифты в папку игры..."))
     try:
-        count = copy_bundle(bundle_dir, game_dir, log=log)
+        if user_font:
+            regular_font, bold_font, light_font = copy_user_font(user_font, game_dir)
+            count = len({face[0] for face in user_font.values()})
+        else:
+            count = copy_bundle(bundle_dir, game_dir, log=log)
     except Exception as e:
         log(tr("  ОШИБКА копирования: {0}").format(e))
         return result
     log(tr("  Скопировано файлов: {0} (в {1}).").format(count, game_dir))
-    missing = missing_fonts(game_dir, regular_font, bold_font, light_font)
+    missing = missing_fonts(game_dir, *[f.split("@")[-1] for f in (regular_font, bold_font, light_font) if f])
     if missing:
         log(
             tr("  ОШИБКА: после копирования в игре нет шрифтов, на которые "
@@ -602,88 +813,100 @@ def apply_all(bundle_dir, game_dir, lang, log=None):
         return result
     result["fonts"] = "done"
 
-    # --- 2. gui.rpy ------------------------------------------------------
-    log(tr("2/3. Подключаю шрифты в gui.rpy (язык: {0})...").format(lang))
+    # --- 2. шрифты в gui.rpy (или в отдельный fonts.rpy) ----------------
+    log(tr("2/3. Подключаю шрифты (язык: {0})...").format(lang))
+    gui_path, why = find_font_target(game_dir)
+    if why == "missing":
+        log(tr("  gui.rpy не найден в папке game — шрифты будут прописаны в отдельный "
+               "файл {0}.").format(FONTS_FILENAME))
+    elif why == "ambiguous":
+        log(tr("  В папке game найдено несколько файлов gui.rpy — шрифты будут прописаны в "
+               "отдельный файл {0}.").format(FONTS_FILENAME))
+    gui_name = os.path.basename(gui_path)
     try:
-        gui_path = find_game_file(game_dir, "gui.rpy")
-    except PatchTargetError as e:
-        log(tr("  ОШИБКА: {0}").format(e))
-        gui_path = None
-        result["gui"] = "error"
-    if gui_path is None and result.get("gui") != "error":
-        log(
-            tr("  gui.rpy не найден нигде в папке game — шаг пропущен. Если у "
-            "игры остался только gui.rpyc, сначала нажмите «Подготовить "
-            "игру».")
-        )
-    elif gui_path is not None:
-        try:
-            status, new_text = patch_gui_text(read_text(gui_path), lang, regular_font, bold_font)
-            if status == ALREADY:
-                log(
-                    tr("  В gui.rpy уже есть блок «translate {0} python:» — "
-                    "шаг пропущен, файл не менялся.").format(lang)
-                )
-                result["gui"] = "already"
+        existed = os.path.isfile(gui_path)
+        old_text = read_text(gui_path) if existed else ""
+        status, new_text = patch_gui_text(old_text, lang, regular_font, bold_font)
+        if status == ALREADY:
+            log(
+                tr("  В {0} уже есть блок «translate {1} python:» — шаг пропущен, "
+                   "файл не менялся.").format(gui_name, lang)
+            )
+            result["gui"] = "already"
+        else:
+            write_text(gui_path, new_text)
+            if existed:
+                log(tr("  В конец {0} добавлен блок «translate {1} python:».").format(gui_name, lang))
             else:
-                write_text(gui_path, new_text)
-                log(tr("  В конец gui.rpy добавлен блок «translate {0} python:».").format(lang))
-                result["gui"] = "done"
-        except Exception as e:
-            log(tr("  ОШИБКА при правке gui.rpy: {0}").format(e))
-            result["gui"] = "error"
+                log(tr("  Создан файл {0} с блоком «translate {1} python:».").format(gui_path, lang))
+            result["gui"] = "done"
+    except Exception as e:
+        log(tr("  ОШИБКА при правке {0}: {1}").format(gui_name, e))
+        result["gui"] = "error"
 
-    # --- 3. screens.rpy ----------------------------------------------------
-    log(tr("3/3. Добавляю выбор языка в настройки (screens.rpy)..."))
     try:
-        screens_path = find_game_file(game_dir, "screens.rpy")
+        write_language_settings(game_dir, lang, log)
+    except OSError as e:
+        log(tr("  ОШИБКА: {0}").format(e))
+        result["gui"] = "error"
+
+    # --- 3. выбор языка в screen preferences() ---------------------------
+    log(tr("3/3. Добавляю выбор языка в настройки (screen preferences)..."))
+    try:
+        screens_path = find_screens_file(game_dir, log=log)
     except PatchTargetError as e:
         log(tr("  ОШИБКА: {0}").format(e))
         screens_path = None
         result["screens"] = "error"
     if screens_path is None and result.get("screens") != "error":
         log(
-            tr("  screens.rpy не найден нигде в папке game — шаг пропущен. "
-            "Если у игры остался только screens.rpyc, сначала нажмите "
-            "«Подготовить игру».")
+            tr("  Файл с экраном настроек (screen preferences) не найден нигде в папке game — "
+               "шаг пропущен. Если у игры остались только скомпилированные .rpyc, сначала "
+               "нажмите «Подготовить игру». Либо добавьте выбор языка в меню настроек вручную.")
         )
     elif screens_path is not None:
+        screens_name = os.path.basename(screens_path)
+        try:
+            rel = os.path.relpath(screens_path, game_dir).replace(os.sep, "/")
+        except ValueError:
+            rel = screens_path
+        log(tr("  Экран настроек найден в файле: {0}").format(rel))
         try:
             status, payload = patch_screens_text(read_text(screens_path), lang, name)
             if status == DONE_APPENDED:
                 write_text(screens_path, payload)
                 log(
-                    tr("  В screen preferences() уже был свой список языков — "
-                    "в него добавлена кнопка «{0}».").format(name)
+                    tr("  В screen preferences() ({0}) уже был свой список языков — "
+                       "в него добавлена кнопка «{1}».").format(screens_name, name)
                 )
                 result["screens"] = "done"
             elif status == DONE:
                 write_text(screens_path, payload)
                 log(
-                    tr("  В screen preferences() добавлен новый блок выбора "
-                    "языка (кнопка «{0}»).").format(name)
+                    tr("  В screen preferences() ({0}) добавлен новый блок выбора "
+                       "языка (кнопка «{1}»).").format(screens_name, name)
                 )
                 result["screens"] = "done"
             elif status == ALREADY:
                 log(
-                    tr("  В screens.rpy уже есть выбор этого языка ({0}) — "
-                    "шаг пропущен, файл не менялся.").format(payload)
+                    tr("  В {0} уже есть выбор этого языка ({1}) — "
+                       "шаг пропущен, файл не менялся.").format(screens_name, payload)
                 )
                 result["screens"] = "already"
             elif status == NO_SCREEN:
                 log(
-                    tr("  В screens.rpy не найден screen preferences() — шаг "
-                    "пропущен, файл не менялся. Добавьте блок выбора языка "
-                    "в меню настроек вручную.")
+                    tr("  В {0} не найден screen preferences() — шаг "
+                       "пропущен, файл не менялся. Добавьте блок выбора языка "
+                       "в меню настроек вручную.").format(screens_name)
                 )
             else:  # NO_ANCHOR
                 log(
-                    tr("  В screen preferences() нет вообще ни одного vbox: — "
-                    "не знаю, куда вставлять, шаг пропущен, файл не "
-                    "менялся. Добавьте блок выбора языка вручную.")
+                    tr("  В screen preferences() ({0}) нет вообще ни одного vbox: — "
+                       "не знаю, куда вставлять, шаг пропущен, файл не "
+                       "менялся. Добавьте блок выбора языка вручную.").format(screens_name)
                 )
         except Exception as e:
-            log(tr("  ОШИБКА при правке screens.rpy: {0}").format(e))
+            log(tr("  ОШИБКА при правке {0}: {1}").format(screens_name, e))
             result["screens"] = "error"
 
     return result

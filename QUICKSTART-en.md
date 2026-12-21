@@ -20,6 +20,67 @@ Click on the image to enlarge:
 7. Once translation is complete, click «Update Fonts, Enable Language» (if you also want translated character names, check «Apply Localized Names»).
 8. Launch the game, open Settings, and enable the desired language (a new option will be available).
 
+Basic workflow, step-by-step (click on an image to enlarge):
+
+### Initial Launch and Installation
+<p align="center">
+  <img src="RenPy-Translator_BB/images/wizard.png" width="450" ​​alt="wizard">
+</p>
+1. Extract the program archive into a separate folder.
+2. Run `RenPy_Translator.bat`.
+3. Follow the instructions in the "Installation Wizard" that appears: select the required components and agree to their installation.
+
+### Select a Game
+<p align="center">
+  <img src="RenPy-Translator_BB/images/step1.png" width="450" ​​alt="step1">
+</p>
+1. In the «Game Folder» field, click «Browse…».
+2. Select the game's root folder.
+
+### Prepare the Game for Localization
+<p align="center">
+  <img src="RenPy-Translator_BB/images/step2.png" width="450" ​​alt="step2">
+</p>
+1. Click «Prepare game (unpack .rpa / .rpyc files)" and confirm the download of the `unrpyc` tool.
+2. The «Delete packed .rpa files» button is an optional cleanup step—use it **only after unpacking**. This is recommended to free up disk space (these files are no longer needed for translation or for the game to function).
+
+### Create Localization Files
+<p align="center">
+  <img src="RenPy-Translator_BB/images/step3.png" width="450" ​​alt="step3">
+</p>
+0. Ensure that the game version and the SDK version are compatible: the initial digits should match, and the SDK version should not be lower than the game version.
+1. Select the «Original Language» — the language of the game.
+2. Select the «Target Language» — the language into which the game will be translated.
+3. Click the «Generate translation files" button. If an error occurs, or if the SDK returns an empty result for any reason, use the «Experimental — create without SDK» option as a fallback.
+
+### Select and configure the translator
+<p align="center">
+  <img src="RenPy-Translator_BB/images/step4.png" width="800" alt="step4">
+</p>
+This section covers the setup process specifically for the TranslateGemma and Gemma 4 translators. The process for other translators is identical, with the exception that the second step (configuration) is skipped.
+1. From the «Translator» dropdown menu, select either Gemma 4 or TranslateGemma.
+2. Specify the path to your `llama.cpp` installation and the path to the `.gguf` model file. If you used the "Installation Wizard," these paths will be filled in automatically.
+3. Adjust the translator settings. It is recommended to keep the default values.
+4. Launch the translator and wait for a confirmation message in the window that appears, indicating that it has started successfully (see the next step, point 1 — "Running on http://...:...").
+5. Click the "Check translator" button. If everything is set up correctly, a success message will appear; otherwise, the program will indicate what went wrong.
+
+### Start the translation
+<p align="center">
+  <img src="RenPy-Translator_BB/images/step5.png" width="450" ​​alt="step5">
+</p>
+1. Ensure that the local server is running (if you have selected LibreTranslate or a neural network-based translator) — the command line interface should display a line stating "Running on http://...:...".
+2. Ensure the «Use translation cache» checkbox is selected, then click the «Start translation» button.
+
+### After translation
+<p align="center">
+  <img src="RenPy-Translator_BB/images/step6.png" width="450" ​​alt="step6">
+</p>
+Once the translation is complete (a corresponding message will appear in the log), use the following features:
+
+1. Select the font you wish to add to the game from the drop-down menu (you can choose a font from the program's folder or one installed on your Windows system).
+2. Click the «Update fonts, enable language" button; this will add the font to the game and include a new language-selection option in the game's settings menu. You **must** click this button; otherwise, the translation will not appear in the game.
+3. «Apply localized names» checkbox (optional): check this box if you want character names to be translated in addition to the text itself; unchecking it will restore the original names.
+
 ---
 
 ## 1. First Launch and Installation

@@ -529,6 +529,9 @@ _NOT_SAY_WORDS = frozenset({
 })
 
 
+RE_NVL = re.compile(r'^[ \t]+(?:#[ \t]*)?nvl[ \t]+clear[ \t]*$')
+
+
 def _is_voice_who(who):
     """True, если «кто говорит» — служебный оператор Ren'Py (voice, play, show ...),
     а не персонаж: такую строку переводить нельзя."""
@@ -605,6 +608,9 @@ def find_translatable(lines):
             comments = []
             k = i
             while k < n:
+                if RE_NVL.match(_strip_eol(lines[k])):
+                    k += 1
+                    continue
                 mc = RE_COMMENT_DLG.match(_strip_eol(lines[k]))
                 if not mc or mc.group('indent') != indent:
                     break
@@ -613,6 +619,9 @@ def find_translatable(lines):
             codes = []
             j = k
             while j < n:
+                if not codes and RE_NVL.match(_strip_eol(lines[j])):
+                    j += 1
+                    continue
                 md = RE_DLG.match(_strip_eol(lines[j]))
                 if not md or md.group('indent') != indent or md.group('who').strip() in ('old', 'new'):
                     break

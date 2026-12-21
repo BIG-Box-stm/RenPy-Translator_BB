@@ -23,6 +23,20 @@ Unless a component is explicitly marked as included with the application, it is 
 
 The LXGW WenKai TC font files are included with the application. The project describes LXGW WenKai TC as a derivative of Klee One by FONTWORKS. See the upstream project for its attribution and licensing information.
 
+### Google Noto Fonts (Noto Sans Arabic, Noto Sans Devanagari, Noto Sans KR)
+
+- **Project:** Google Noto Fonts
+- **Author / copyright notice:** Copyright 2012-2026 The Noto Project Authors ([https://github.com/notofonts](https://github.com/notofonts))
+- **License:** SIL Open Font License 1.1 (OFL-1.1)
+- **Sources:**
+  - Noto Sans Arabic: [https://github.com/notofonts/arabic](https://github.com/notofonts/arabic)
+  - Noto Sans Devanagari: [https://github.com/notofonts/devanagari](https://github.com/notofonts/devanagari)
+  - Noto Sans KR: [https://github.com/notofonts/noto-cjk](https://github.com/notofonts/noto-cjk)
+- **License information:** [https://scripts.sil.org/OFL](https://scripts.sil.org/OFL)   [Arabic OFL - https://github.com/notofonts/arabic/blob/main/OFL.txt](https://github.com/notofonts/arabic/blob/main/OFL.txt)   [Devanagari OFL - https://github.com/notofonts/devanagari/blob/main/OFL.txt](https://github.com/notofonts/devanagari/blob/main/OFL.txt)   [Korean OFL - https://github.com/notofonts/noto-cjk/blob/main/Sans/LICENSE](https://github.com/notofonts/noto-cjk/blob/main/Sans/LICENSE)
+- **Bundled license copy:** [RenPy-Translator_BB/game/fonts/OFL-NotoSans.txt](RenPy-Translator_BB/game/fonts/OFL-NotoSans.txt)
+
+The Noto Sans Arabic, Noto Sans Devanagari, and Noto Sans KR font files are included with the application to provide script support for Arabic, Hindi (Devanagari), and Korean (Hangul) interfaces.
+
 ---
 
 ## Software downloaded or installed separately

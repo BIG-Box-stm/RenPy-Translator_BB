@@ -31,7 +31,7 @@ DEFAULT_URL = "http://127.0.0.1:8080"
 DEFAULT_NGL = "auto"
 DEFAULT_NP = 2
 DEFAULT_CTX = 2048
-DEFAULT_N_PREDICT = 256
+DEFAULT_N_PREDICT = 512
 DEFAULT_MTP = 2      # предлагаемых токенов MTP (0 — без MTP)
 
 # Тексты промптов лежат в папке prompts/ (см. prompts.py) — встроенных

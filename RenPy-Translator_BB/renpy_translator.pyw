@@ -30,6 +30,7 @@ import i18n
 from i18n import mark, tr
 import concurrent.futures
 import hashlib
+import inspect
 import os
 import queue
 import re
@@ -61,6 +62,8 @@ import libretranslate_translate
 import project
 import prompts
 import renpy_sdk
+import tl_ids
+import user_fonts
 import renpy_save_gui
 import renpy_tl_generator
 import rpa_tools
@@ -497,56 +500,56 @@ class App(tk.Tk):
         self.libre_url_entry = ttk.Entry(frame_engine, textvariable=self.libre_url_var, width=22)
         self.libre_url_entry.grid(row=1, column=2, sticky="w", padx=(20, 0), pady=(2, 0))
 
-        self.launch_libre_label = ttk.Label(frame_engine, text=tr("Только для LibreTranslate:"))
-        self.launch_libre_label.grid(row=0, column=4, sticky="w", padx=(16, 0))
-        self.launch_libre_btn = ttk.Button(
-            frame_engine, text=tr("Запустить LibreTranslate"),
-            command=self._start_launch_libretranslate,
-        )
-        self.launch_libre_btn.grid(row=1, column=4, sticky="w", padx=(16, 0), pady=(2, 0))
+        # Правая часть строки — «Проверка / Запуск / Кэш». Колонки 3–5 растягиваются
+        # вместе с окном (weight=1), а каждая пара «подпись + кнопка» лежит в своей
+        # ячейке по центру колонки: промежутки между блоками и до краёв получаются
+        # равными — так же, как у кнопок «Редактор сохранений» / «Мастер установки».
+        for _col in (3, 4, 5):
+            frame_engine.columnconfigure(_col, weight=1)
+
+        def engine_cell(label_text, button_text, command, column):
+            cell = ttk.Frame(frame_engine)
+            label = ttk.Label(cell, text=label_text)
+            label.grid(row=0, column=0, sticky="w")
+            button = ttk.Button(cell, text=button_text, command=command)
+            button.grid(row=1, column=0, sticky="w", pady=(2, 0))
+            cell.grid(row=0, column=column, rowspan=2, sticky="n", padx=8)
+            return cell, label, button
+
+        # Запуск локальных движков: у каждого своя ячейка в колонке 4 — показывается
+        # только ячейка выбранного движка (см. _on_engine_changed).
+        (self.launch_libre_cell, self.launch_libre_label, self.launch_libre_btn) = engine_cell(
+            tr("Только для LibreTranslate:"), tr("Запустить LibreTranslate"),
+            self._start_launch_libretranslate, 4)
 
         self.gemma_url_label = ttk.Label(frame_engine, text=tr("Адрес Translate Gemma:"))
         self.gemma_url_label.grid(row=0, column=2, sticky="w", padx=(20, 0))
         self.gemma_url_entry = ttk.Entry(frame_engine, textvariable=self.gemma_url_var, width=22)
         self.gemma_url_entry.grid(row=1, column=2, sticky="w", padx=(20, 0), pady=(2, 0))
 
-        self.gemma_launch_label = ttk.Label(frame_engine, text=tr("Только для Translate Gemma:"))
-        self.gemma_launch_label.grid(row=0, column=4, sticky="w", padx=(16, 0))
-        self.launch_gemma_btn = ttk.Button(
-            frame_engine, text=tr("Запустить Translate Gemma"),
-            command=self._start_launch_gemma,
-        )
-        self.launch_gemma_btn.grid(row=1, column=4, sticky="w", padx=(16, 0), pady=(2, 0))
+        (self.launch_gemma_cell, self.gemma_launch_label, self.launch_gemma_btn) = engine_cell(
+            tr("Только для Translate Gemma:"), tr("Запустить Translate Gemma"),
+            self._start_launch_gemma, 4)
 
         self.gemma4_url_label = ttk.Label(frame_engine, text=tr("Адрес Gemma 4:"))
         self.gemma4_url_label.grid(row=0, column=2, sticky="w", padx=(20, 0))
         self.gemma4_url_entry = ttk.Entry(frame_engine, textvariable=self.gemma4_url_var, width=22)
         self.gemma4_url_entry.grid(row=1, column=2, sticky="w", padx=(20, 0), pady=(2, 0))
 
-        self.gemma4_launch_label = ttk.Label(frame_engine, text=tr("Только для Gemma 4:"))
-        self.gemma4_launch_label.grid(row=0, column=4, sticky="w", padx=(16, 0))
-        self.launch_gemma4_btn = ttk.Button(
-            frame_engine, text=tr("Запустить Gemma 4"),
-            command=self._start_launch_gemma4,
-        )
-        self.launch_gemma4_btn.grid(row=1, column=4, sticky="w", padx=(16, 0), pady=(2, 0))
+        (self.launch_gemma4_cell, self.gemma4_launch_label, self.launch_gemma4_btn) = engine_cell(
+            tr("Только для Gemma 4:"), tr("Запустить Gemma 4"),
+            self._start_launch_gemma4, 4)
 
         # Очистка кэша выбранного переводчика (для любого движка) — правее кнопки запуска.
-        self.clear_cache_label = ttk.Label(frame_engine, text=tr("Кэш:"))
-        self.clear_cache_label.grid(row=0, column=5, sticky="w", padx=(16, 0))
-        self.clear_cache_btn = ttk.Button(
-            frame_engine, text=tr("Очистить кэш переводчика"), command=self._clear_cache,
-        )
-        self.clear_cache_btn.grid(row=1, column=5, sticky="w", padx=(16, 0), pady=(2, 0))
+        (self.clear_cache_cell, self.clear_cache_label, self.clear_cache_btn) = engine_cell(
+            tr("Кэш:"), tr("Очистить кэш переводчика"), self._clear_cache, 5)
 
         # Проверка переводчика (для любого движка): ничего не запускает и не
-        # меняет, только отправляет тестовую строку и показывает ответ. У
-        # локальных движков стоит левее кнопки «Запустить...», у онлайновых —
-        # левее галочки «Запомнить ключ» (см. _on_engine_changed).
-        self.test_label = ttk.Label(frame_engine, text=tr("Проверка:"))
-        self.test_btn = ttk.Button(
-            frame_engine, text=tr("Проверить переводчик"), command=self._start_test_translator,
-        )
+        # меняет, только отправляет тестовую строку и показывает ответ. Всегда
+        # стоит в колонке 3 — левее «Запустить...» (у онлайновых движков — левее
+        # галочки «Запомнить ключ», см. _on_engine_changed).
+        (self.test_cell, self.test_label, self.test_btn) = engine_cell(
+            tr("Проверка:"), tr("Проверить переводчик"), self._start_test_translator, 3)
         self.remember_keys_check = ttk.Checkbutton(
             frame_engine, text=tr("Запомнить ключ"), variable=self.remember_keys_var,
         )
@@ -588,88 +591,103 @@ class App(tk.Tk):
         group_lang = ttk.LabelFrame(frame_groups, text=tr("Настройки языка"))
         group_lang.grid(row=0, column=1, sticky="nwe", padx=(8, 0))
 
-        gt_pad = {"padx": 8, "pady": (4, 0)}
+        def field_cell(group, column):
+            """Колонка «подпись над полем». Колонка группы тянется вместе с окном
+            (weight=1), а сама ячейка стоит в ней по центру — поля распределяются
+            с равными промежутками между собой и до краёв группы."""
+            cell = ttk.Frame(group)
+            cell.grid(row=0, column=column, sticky="n", padx=8, pady=(4, 4))
+            group.columnconfigure(column, weight=1)
+            return cell
 
-        ttk.Label(group_translate, text=tr("Разделитель:")).grid(row=0, column=0, sticky="w", **gt_pad)
-        self.batch_items_label = ttk.Label(group_translate, text=tr("Строк в пачке:"))
-        self.batch_items_label.grid(row=0, column=1, sticky="w", **gt_pad)
-        self.batch_delay_label = ttk.Label(group_translate, text=tr("Задержка запросов, сек:"))
-        self.batch_delay_label.grid(row=0, column=2, sticky="w", **gt_pad)
+        def put_field(label, widget):
+            label.grid(row=0, column=0, sticky="w")
+            widget.grid(row=1, column=0, sticky="w", pady=(2, 0))
+
+        tr_c0 = field_cell(group_translate, 0)
+        tr_c1 = field_cell(group_translate, 1)
+        tr_c2 = field_cell(group_translate, 2)
 
         self.marker_combo = ttk.Combobox(
-            group_translate, textvariable=self.marker_var, width=18,
+            tr_c0, textvariable=self.marker_var, width=18,
             values=marker_presets(),
         )
-        self.marker_combo.grid(row=1, column=0, sticky="w", padx=8, pady=(0, 0))
+        put_field(ttk.Label(tr_c0, text=tr("Разделитель:")), self.marker_combo)
+
+        self.batch_items_label = ttk.Label(tr_c1, text=tr("Строк в пачке:"))
         self.batch_items_var = tk.StringVar(value="")
-        self.batch_items_entry = ttk.Entry(group_translate, textvariable=self.batch_items_var, width=8)
-        self.batch_items_entry.grid(row=1, column=1, sticky="w", padx=8, pady=(0, 0))
+        self.batch_items_entry = ttk.Entry(tr_c1, textvariable=self.batch_items_var, width=8)
+        put_field(self.batch_items_label, self.batch_items_entry)
+
+        self.batch_delay_label = ttk.Label(tr_c2, text=tr("Задержка запросов, сек:"))
         self.batch_delay_var = tk.StringVar(value="")
-        self.batch_delay_entry = ttk.Entry(group_translate, textvariable=self.batch_delay_var, width=8)
-        self.batch_delay_entry.grid(row=1, column=2, sticky="w", padx=8, pady=(0, 0))
+        self.batch_delay_entry = ttk.Entry(tr_c2, textvariable=self.batch_delay_var, width=8)
+        put_field(self.batch_delay_label, self.batch_delay_entry)
+
         # Выбор промпта — на тех же ячейках, что и «Строк в пачке» (у
         # нейросетевых движков пакетов нет, а у пакетных нет промпта), см.
         # _on_engine_changed().
-        self.prompt_label = ttk.Label(group_translate, text=tr("Промпт:"))
-        self.prompt_label.grid(row=0, column=1, sticky="w", **gt_pad)
+        self.prompt_label = ttk.Label(tr_c1, text=tr("Промпт:"))
         self.prompt_combo = ttk.Combobox(
-            group_translate, textvariable=self.prompt_var, state="readonly", width=10,
+            tr_c1, textvariable=self.prompt_var, state="readonly", width=10,
             values=[label for label, _f in prompts.list_prompts()],
             postcommand=self._refresh_prompt_list,
         )
-        self.prompt_combo.grid(row=1, column=1, sticky="w", padx=8, pady=(0, 0))
+        put_field(self.prompt_label, self.prompt_combo)
         # «Тип перевода» — правее промпта (на ячейках «Задержка запросов», которых у
         # нейросетевых движков нет), см. _on_engine_changed().
-        self.mode_label = ttk.Label(group_translate, text=tr("Тип перевода:"))
-        self.mode_label.grid(row=0, column=2, sticky="w", **gt_pad)
+        self.mode_label = ttk.Label(tr_c2, text=tr("Тип перевода:"))
         self.mode_combo = ttk.Combobox(
-            group_translate, textvariable=self.mode_var, state="readonly", width=11,
+            tr_c2, textvariable=self.mode_var, state="readonly", width=11,
             values=mode_choices(),
         )
-        self.mode_combo.grid(row=1, column=2, sticky="w", padx=8, pady=(0, 0))
+        put_field(self.mode_label, self.mode_combo)
         self.mode_combo.bind("<<ComboboxSelected>>", self._on_mode_changed)
-        self.batch_defaults_label = ttk.Label(group_translate, text="", justify="left")
-        self.batch_defaults_label.grid(row=2, column=0, columnspan=3, sticky="w", padx=8, pady=(2, 0))
+        self.batch_defaults_label = ttk.Label(group_translate, text="", justify="center")
+        self.batch_defaults_label.grid(row=2, column=0, columnspan=3, padx=8, pady=(2, 0))
         self.batch_note_label = ttk.Label(
             group_translate,
             text=tr("(оставьте поля пустыми, чтобы использовать эти значения)"),
         )
-        self.batch_note_label.grid(row=3, column=0, columnspan=3, sticky="w", padx=8, pady=(6, 8))
+        self.batch_note_label.grid(row=3, column=0, columnspan=3, padx=8, pady=(6, 8))
+        # Галочки — одним блоком по центру группы (внутри блока выровнены по левому краю).
+        gender_cell = ttk.Frame(group_translate)
+        gender_cell.grid(row=4, column=0, columnspan=3)
         # Включается только для Gemma 4 (см. _on_engine_changed). Translate
         # Gemma и так получает имя говорящего через RULES в контекстном режиме.
         self.gender_check = ttk.Checkbutton(
-            group_translate, text=tr("Учитывать пол говорящего"),
+            gender_cell, text=tr("Учитывать пол говорящего"),
             variable=self.gender_var, state="disabled",
             command=self._update_gender_widgets,
         )
-        self.gender_check.grid(row=4, column=0, columnspan=3, sticky="w", padx=8, pady=(0, 2))
+        self.gender_check.grid(row=0, column=0, sticky="w", pady=(0, 2))
         # Доступна только вместе с «Согласованием по роду».
         self.player_female_check = ttk.Checkbutton(
-            group_translate, text=tr("Игрок — женский персонаж"),
+            gender_cell, text=tr("Игрок — женский персонаж"),
             variable=self.player_female_var, state="disabled",
         )
-        self.player_female_check.grid(row=5, column=0, columnspan=3, sticky="w", padx=8, pady=(0, 8))
+        self.player_female_check.grid(row=1, column=0, sticky="w", pady=(0, 8))
 
-        ttk.Label(group_lang, text=tr("Язык оригинала:")).grid(row=0, column=0, sticky="w", **gt_pad)
-        ttk.Label(group_lang, text=tr("Язык перевода:")).grid(row=0, column=1, sticky="w", **gt_pad)
-        ttk.Label(group_lang, text=tr("Код перевода:")).grid(row=0, column=2, sticky="w", **gt_pad)
+        lg_c0 = field_cell(group_lang, 0)
+        lg_c1 = field_cell(group_lang, 1)
+        lg_c2 = field_cell(group_lang, 2)
         self.src_combo = ttk.Combobox(
-            group_lang, textvariable=self.src_lang_var, state="readonly", width=16,
+            lg_c0, textvariable=self.src_lang_var, state="readonly", width=16,
             values=lang_choices(),
         )
-        self.src_combo.grid(row=1, column=0, sticky="w", padx=8, pady=(0, 4))
+        put_field(ttk.Label(lg_c0, text=tr("Язык оригинала:")), self.src_combo)
         self.dest_combo = ttk.Combobox(
-            group_lang, textvariable=self.dest_lang_var, state="readonly", width=16,
+            lg_c1, textvariable=self.dest_lang_var, state="readonly", width=16,
             values=lang_choices(),
         )
-        self.dest_combo.grid(row=1, column=1, sticky="w", padx=8, pady=(0, 4))
+        put_field(ttk.Label(lg_c1, text=tr("Язык перевода:")), self.dest_combo)
         self.dest_combo.bind("<<ComboboxSelected>>", self._on_dest_lang_changed)
         # Код перевода — только для чтения: его подставляет программа по
         # «Языку перевода».
         self.lang_code_entry = ttk.Entry(
-            group_lang, textvariable=self.lang_code_var, width=8, state="readonly",
+            lg_c2, textvariable=self.lang_code_var, width=8, state="readonly",
         )
-        self.lang_code_entry.grid(row=1, column=2, sticky="w", padx=8, pady=(0, 4))
+        put_field(ttk.Label(lg_c2, text=tr("Код перевода:")), self.lang_code_entry)
 
         self.generate_tl_btn = ttk.Button(
             group_lang, text=tr("Сгенерировать файлы перевода"),
@@ -689,21 +707,30 @@ class App(tk.Tk):
         # --- Опции + кнопки перевода/шрифтов -----------------------------
         frame_opts = ttk.Frame(self)
         frame_opts.pack(fill="x", **pad)
+        # Три колонки одинаково тянутся вместе с окном, каждая — ячейка по центру:
+        # промежутки между колонками и до краёв окна равные.
+        opt_cells = []
+        for _col in range(3):
+            frame_opts.columnconfigure(_col, weight=1)
+            cell = ttk.Frame(frame_opts)
+            cell.grid(row=0, column=_col, sticky="n", padx=8)
+            opt_cells.append(cell)
+        opt0, opt1, opt2 = opt_cells
         ttk.Checkbutton(
-            frame_opts, text=tr("Перезаписывать уже переведённые строки"),
+            opt0, text=tr("Перезаписывать уже переведённые строки"),
             variable=self.overwrite_var,
         ).grid(row=0, column=0, sticky="w")
         ttk.Checkbutton(
-            frame_opts, text=tr("Использовать кэш переводов"),
+            opt1, text=tr("Использовать кэш переводов"),
             variable=self.use_cache_var,
-        ).grid(row=0, column=1, sticky="w", padx=(20, 0))
+        ).grid(row=0, column=0, sticky="w")
         self.translate_names_check = ttk.Checkbutton(
-            frame_opts, text=tr("Применить локализованные имена"),
+            opt2, text=tr("Применить локализованные имена"),
             variable=self.translate_names_var, command=self._on_translate_names_toggled,
         )
-        self.translate_names_check.grid(row=0, column=2, sticky="w", padx=(20, 0))
+        self.translate_names_check.grid(row=0, column=0, sticky="w")
 
-        frame_btns_left = ttk.Frame(frame_opts)
+        frame_btns_left = ttk.Frame(opt0)
         frame_btns_left.grid(row=1, column=0, sticky="w", pady=(8, 0))
         self.start_btn = ttk.Button(frame_btns_left, text=tr("Начать перевод"), command=self._start)
         self.start_btn.pack(side="left")
@@ -711,23 +738,66 @@ class App(tk.Tk):
         self.stop_btn.pack(side="left", padx=(8, 0))
 
         self.update_fonts_btn = ttk.Button(
-            frame_opts, text=tr("Обновить шрифты, включить язык"),
+            opt1, text=tr("Обновить шрифты, включить язык"),
             command=self._start_update_fonts, state="disabled",
         )
-        self.update_fonts_btn.grid(row=1, column=1, sticky="w", padx=(20, 0), pady=(8, 0))
+        self.update_fonts_btn.grid(row=1, column=0, sticky="w", pady=(8, 0))
 
         self.editor_btn = ttk.Button(
-            frame_opts, text=tr("Редактор переводов"), command=self._open_editor,
+            opt2, text=tr("Редактор переводов"), command=self._open_editor,
         )
-        self.editor_btn.grid(row=1, column=2, sticky="w", padx=(20, 0), pady=(8, 0))
+        self.editor_btn.grid(row=1, column=0, sticky="w", pady=(8, 0))
 
 
         self.status_var = tk.StringVar(value="")
         self.eta_var = tk.StringVar(value="")
         row_status = ttk.Frame(self)
-        row_status.pack(fill="x", padx=8)
-        ttk.Label(row_status, textvariable=self.status_var).pack(side="left")
+        row_status.pack(fill="x", padx=8, pady=2)
+        status_label = ttk.Label(row_status, textvariable=self.status_var)
+        status_label.pack(side="left", pady=3)
         ttk.Label(row_status, textvariable=self.eta_var).pack(side="right")
+
+        # Список шрифтов: в строке состояния, ровно под кнопкой обновления шрифтов.
+        self.game_font_var = tk.StringVar(
+            value=self.settings.get("game_font") or user_fonts.DEFAULT_NAME)
+        self.font_combo = ttk.Combobox(
+            self, textvariable=self.game_font_var, state="readonly",
+            postcommand=self._refresh_fonts,
+        )
+
+        def place_font_combo(_event=None):
+            # Список шрифтов — под кнопкой обновления шрифтов, по её центру, но
+            # немного уже самой кнопки. Положение пересчитывается при любом
+            # изменении размеров окна, поэтому он «едет» вместе с кнопкой.
+            btn_w = self.update_fonts_btn.winfo_width()
+            if btn_w <= 1:
+                return
+            width = max(110, int(btn_w * 0.78))
+            x = (self.update_fonts_btn.winfo_rootx() - row_status.winfo_rootx()
+                 + (btn_w - width) // 2)
+            if x > 0:
+                self.font_combo.place(in_=row_status, x=x, rely=0.5, anchor="w", width=width)
+                status_label.configure(wraplength=max(x - 8, 100))
+
+        # Перерасчёт откладывается до конца раскладки (after_idle): при растягивании окна
+        # кнопка переезжает вместе со своей ячейкой, и в момент самого события её
+        # координаты на экране ещё старые.
+        placing = {"pending": False}
+
+        def place_font_combo_later(_event=None):
+            if placing["pending"]:
+                return
+            placing["pending"] = True
+
+            def run():
+                placing["pending"] = False
+                place_font_combo()
+            self.after_idle(run)
+
+        for _w in (row_status, frame_opts, opt1, self.update_fonts_btn):
+            _w.bind("<Configure>", place_font_combo_later, add="+")
+        self.lang_code_var.trace_add("write", lambda *_a: self._refresh_fonts(reset_to_default=True))
+        self._refresh_fonts()
         self.progress = ttk.Progressbar(self, mode="determinate")
         self.progress.pack(fill="x", **pad)
 
@@ -919,6 +989,23 @@ class App(tk.Tk):
     # Срабатывает сразу по клику, а не при "Начать перевод" — см.
     # обсуждение в handoff-документе.
     # ------------------------------------------------------------------
+    def _refresh_fonts(self, reset_to_default=False):
+        """Обновляет список шрифтов под язык перевода (и подхватывает новые файлы)."""
+        combo = getattr(self, "font_combo", None)
+        if combo is None or not combo.winfo_exists():
+            return
+        lang = self.lang_code_var.get().strip()
+        families = user_fonts.choices(os.path.join(self.fonts_bundle_dir, "fonts"), lang)
+        combo.configure(values=list(families))
+        if reset_to_default or self.game_font_var.get() not in families:
+            self.game_font_var.set(user_fonts.default_name(families, lang))
+
+    def _selected_user_font(self):
+        """Файлы выбранного шрифта: {начертание: (путь, номер в ttc)} или None."""
+        families = user_fonts.choices(
+            os.path.join(self.fonts_bundle_dir, "fonts"), self.lang_code_var.get().strip())
+        return families.get(self.game_font_var.get())
+
     def _on_translate_names_toggled(self):
         use_translated = self.translate_names_var.get()
         if not self.game_dir:
@@ -938,6 +1025,18 @@ class App(tk.Tk):
 
     def _apply_names_worker(self, names_path, use_translated):
         try:
+            # Старые _character_names.txt не содержали what_font. Сохраняем
+            # оригинальные значения из исходников до первой подмены, чтобы
+            # их можно было корректно восстановить при отключении галочки.
+            try:
+                character_names.update_character_font_metadata(
+                    self.game_dir, names_path, log=self._log
+                )
+            except Exception as e:
+                self._log(
+                    tr("Не удалось обновить метаданные what_font: {0}").format(e)
+                )
+
             entries = character_names.parse_names_file(names_path)
             if not entries:
                 self._log(
@@ -950,20 +1049,39 @@ class App(tk.Tk):
                 return
 
             light_font = None
-            if use_translated and os.path.isdir(self.fonts_bundle_dir):
+            regular_font = None
+            user_font = self._selected_user_font()
+            if use_translated and user_font:
+                light_face = user_font.get("light") or user_font.get("regular") or user_font.get("bold")
+                regular_face = user_font.get("regular") or user_font.get("bold") or user_font.get("light")
+                light_font = user_fonts.game_name(light_face)
+                regular_font = user_fonts.game_name(regular_face)
+            elif use_translated and os.path.isdir(self.fonts_bundle_dir):
                 try:
                     light_font = game_patcher.find_light_font(self.fonts_bundle_dir)
                 except game_patcher.FontsNotFoundError as e:
                     self._log(tr("ОШИБКА: {0}").format(e))
+                try:
+                    regular_font, _bold_font = game_patcher.find_font_files(self.fonts_bundle_dir)
+                except game_patcher.FontsNotFoundError as e:
+                    self._log(tr("ОШИБКА поиска Regular: {0}").format(e))
 
             if light_font and not os.path.isfile(
-                    os.path.join(self.game_dir, *light_font.split("/"))):
+                    os.path.join(self.game_dir, *light_font.split("@")[-1].split("/"))):
                 self._log(
                     tr("Запасной шрифт {0} не найден в папке игры — нажмите «Обновить "
                     "шрифты, включить язык», затем включите галочку заново. Шрифты имён "
                     "персонажей со своим who_font пока не меняются.").format(light_font)
                 )
                 light_font = None
+
+            if regular_font and not os.path.isfile(
+                    os.path.join(self.game_dir, *regular_font.split("@")[-1].split("/"))):
+                self._log(
+                    tr("Шрифт Regular {0} не найден в папке игры — нажмите «Обновить "
+                    "шрифты, включить язык», затем включите галочку заново.").format(regular_font)
+                )
+                regular_font = None
 
             self._log(
                 tr("{0} имена персонажей ({1} записей в файле)...")
@@ -972,9 +1090,24 @@ class App(tk.Tk):
                     len(entries),
                 )
             )
+            apply_kwargs = {"light_font_rel": light_font, "log": self._log}
+            try:
+                apply_parameters = inspect.signature(
+                    character_names.apply_character_names
+                ).parameters
+            except (TypeError, ValueError):
+                apply_parameters = {}
+
+            if "regular_font_rel" in apply_parameters:
+                apply_kwargs["regular_font_rel"] = regular_font
+            elif use_translated:
+                self._log(
+                    tr("Замена индивидуального what_font пока недоступна: "
+                       "текущий character_names.py ещё не поддерживает regular_font_rel.")
+                )
+
             stats = character_names.apply_character_names(
-                self.game_dir, entries, use_translated,
-                light_font_rel=light_font, log=self._log,
+                self.game_dir, entries, use_translated, **apply_kwargs
             )
             self._log(
                 tr("Готово: применено — {0} из {1}{2}.").format(
@@ -1155,27 +1288,21 @@ class App(tk.Tk):
 
         online = key in ("google", "deepl")
         if online:
-            self.test_label.grid(row=0, column=2, sticky="w", padx=(20, 0))
-            self.test_btn.grid(row=1, column=2, sticky="w", padx=(20, 0), pady=(2, 0))
-            self.remember_keys_check.grid(row=1, column=3, sticky="w", padx=(16, 0), pady=(2, 0))
+            # «Проверка» остаётся в колонке 3, «Запомнить ключ» — в колонке 4 (на месте запуска).
+            self.remember_keys_check.grid(row=1, column=4, padx=8, pady=(2, 0))
         else:
-            self.test_label.grid(row=0, column=3, sticky="w", padx=(16, 0))
-            self.test_btn.grid(row=1, column=3, sticky="w", padx=(16, 0), pady=(2, 0))
             self.remember_keys_check.grid_remove()
 
         show_libre = key == "libretranslate"
-        for w in (self.libre_url_label, self.libre_url_entry,
-                  self.launch_libre_label, self.launch_libre_btn):
+        for w in (self.libre_url_label, self.libre_url_entry, self.launch_libre_cell):
             w.grid() if show_libre else w.grid_remove()
 
         show_gemma = key == "gemma"
-        for w in (self.gemma_url_label, self.gemma_url_entry,
-                  self.gemma_launch_label, self.launch_gemma_btn):
+        for w in (self.gemma_url_label, self.gemma_url_entry, self.launch_gemma_cell):
             w.grid() if show_gemma else w.grid_remove()
 
         show_gemma4 = key == "gemma4"
-        for w in (self.gemma4_url_label, self.gemma4_url_entry,
-                  self.gemma4_launch_label, self.launch_gemma4_btn):
+        for w in (self.gemma4_url_label, self.gemma4_url_entry, self.launch_gemma4_cell):
             w.grid() if show_gemma4 else w.grid_remove()
 
         if show_gemma:
@@ -2075,6 +2202,7 @@ class App(tk.Tk):
             # То, что на экране зависит от языка интерфейса, хранится кодами/именами
             # файлов, а не показываемым текстом.
             self.settings["ui_language"] = i18n.get_language()
+            self.settings["game_font"] = self.game_font_var.get()
             self.settings["engine_key"] = self._current_engine_key()
             self.settings["src_lang_code"] = lang_code(self.src_lang_var.get(), "en")
             self.settings["dest_lang_code"] = lang_code(self.dest_lang_var.get(), "ru")
@@ -3063,6 +3191,7 @@ tr("Исправить ошибки в файлах не удалось: {0}. П
             except Exception:
                 pass
         finally:
+            self._fix_tl_ids(renpy_lang)
             self.log_queue.put("__GENERATE_TL_DONE__")
 
     def _translate_quarantined_experimental(self, project_dir, renpy_lang, moved):
@@ -3114,6 +3243,16 @@ tr("Исправить ошибки в файлах не удалось: {0}. П
                           .format(len(restored)))
         except Exception as e:
             self._log(tr("Не удалось вернуть файлы из карантина: {0}").format(e))
+
+    def _fix_tl_ids(self, lang):
+        """Приводит идентификаторы в game/tl/<язык> к версии Ren'Py игры (tl_ids.py)."""
+        game_dir = self.game_dir
+        if not game_dir:
+            return
+        try:
+            tl_ids.fix_ids(os.path.dirname(os.path.normpath(game_dir)), game_dir, lang, log=self._log)
+        except Exception as e:
+            self._log(tr("Не удалось проверить идентификаторы строк: {0}").format(e))
 
     def _extract_character_names_step(self, project_dir, renpy_lang):
         """Собирает определения персонажей (define ... = Character(...))
@@ -3605,12 +3744,13 @@ tr("Исправить ошибки в файлах не удалось: {0}. П
 
         if not messagebox.askyesno(
             tr("Изменить файлы игры?"),
-            tr("Сейчас будут скопированы файлы шрифтов в папку игры и "
-            "изменены game/gui.rpy и game/screens.rpy (добавится выбор "
-            "языка «{0}» в меню настроек). Перед этим в корне игры будет создан "
-            "архив с резервной копией этих двух файлов. Если что-то уже было "
-            "добавлено раньше — программа это не продублирует. "
-            "Продолжить?").format(lang),
+            tr("Сейчас будут скопированы файлы шрифтов в папку игры, шрифты "
+            "будут прописаны в game/gui.rpy (если его нет — в новый файл "
+            "game/fonts.rpy), а в файл с экраном настроек (screens.rpy или "
+            "любой другой файл со screen preferences) добавится выбор языка "
+            "«{0}». Перед этим в корне игры будет создан архив с резервной "
+            "копией изменяемых файлов. Если что-то уже было добавлено раньше — "
+            "программа это не продублирует. Продолжить?").format(lang),
         ):
             return
 
@@ -3623,20 +3763,23 @@ tr("Исправить ошибки в файлах не удалось: {0}. П
         self.log_text.delete("1.0", "end")
         self.status_var.set(tr("Обновляю шрифты и меню языка..."))
         threading.Thread(
-            target=self._update_fonts_worker, args=(lang,), daemon=True,
+            target=self._update_fonts_worker, args=(lang, self._selected_user_font()),
+            daemon=True,
         ).start()
 
-    def _update_fonts_worker(self, lang):
+    def _update_fonts_worker(self, lang, user_font):
         try:
             result = game_patcher.apply_all(
                 self.fonts_bundle_dir, self.game_dir, lang, log=self._log,
+                user_font=user_font,
             )
+            self._fix_tl_ids(lang)
             self._log("")
             if result.get("fonts") == "done" and "error" not in result.values():
                 self._log(
                     tr("Готово. Не забудьте протестировать игру — если шрифт "
                     "не отображается, проверьте, что имя файла в "
-                    "game/gui.rpy совпадает с реальным файлом в "
+                    "gui.rpy (или fonts.rpy) совпадает с реальным файлом в "
                     "game/fonts.")
                 )
             else:
@@ -3657,6 +3800,7 @@ tr("Исправить ошибки в файлах не удалось: {0}. П
         уже переведённое сохранится в кэш, а кнопки окна разблокируются."""
         self._cache_ctx = None
         try:
+            self._fix_tl_ids(os.path.basename(os.path.normpath(args[0])))
             self._worker_impl(*args, **kwargs)
         except Exception:
             self._log("")
@@ -4058,6 +4202,7 @@ tr("Исправить ошибки в файлах не удалось: {0}. П
         """Обёртка над _worker_gemma_impl — то же, что _worker: ошибка
         попадает в журнал, кнопки разблокируются при любом исходе."""
         try:
+            self._fix_tl_ids(os.path.basename(os.path.normpath(args[0])))
             self._worker_gemma_impl(*args, **kwargs)
         except Exception:
             if self._gemma_stop_event is not None:
