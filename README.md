@@ -26,7 +26,7 @@ RenPy-Translator\_BB supports local neural language models, the local LibreTrans
 
 The program automates several localization steps: extracting `.rpa` game archives, decompiling `.rpyc` scripts, fixing syntax damaged during decompilation, creating Ren'Py translation files, translating text (screens, dialogue, and character names), and adding fonts that support the target language. It also includes a game save editor.
 
-Previously, translating a game meant downloading and installing several different programs from various sources, running each one individually, figuring out what it did and what to expect as a result, troubleshooting errors (for which solutions often couldn't be found), and manually translating everything via an online translator—which usually yielded mediocre quality. I have consolidated all these steps into a single interface and ensured that everything works together seamlessly. Simply follow the guide below, and you will be able to translate any game built on the Ren'Py engine with just a few clicks.
+Previously, translating a game meant downloading and installing several different programs from various sources, running each one individually, figuring out what it did and what kind of output to expect, troubleshooting errors (for which solutions often couldn't be found), and manually translating everything via an online translator—which usually resulted in mediocre quality. I have consolidated all these steps into a single interface, added several custom scripts and functions, and integrated everything so that it works seamlessly together. Simply follow the guide below, and you’ll be able to translate any game built on the Ren'Py engine with just a few clicks.
 
 > [!NOTE]
 > Languages supported in the current version: **English, Russian, Ukrainian, German, French, Spanish, Italian, Polish, Portuguese, Chinese, Japanese, Korean, Turkish, Arabic, Hindi, Indonesian, and Vietnamese.**
@@ -542,14 +542,10 @@ To display localized names in the game, check «Apply Localized Names» after th
 After translation is complete, be sure to click «Update Fonts, Enable Language». It performs several actions:
 
 1. Copies a set of fonts from the program's `game/fonts` folder into the selected game.
-2. Backs up the editable `gui.rpy` and `screens.rpy` files to the game's root folder.
-3. Adds settings to the game file `game/gui.rpy` that apply the copied fonts to the game (the file path may vary).
-4. Adds a language selection option to the settings menu in the game file `game/screens.rpy` (the file path may vary).
+2. Creates a separate file, `game/_RenPy-Translator-BB-font_styles_<translation-code>.rpy`, containing Ren'Py font settings and any custom styles discovered.
+3. Locates the game's settings file—by filename and/or content—and adds a language selection button to the game's settings menu (this option can be placed anywhere on the screen or within any tab).
 
 Before doing this, select one of the fonts from the drop-down list below the button; this font will then be transferred into the game.
-
-> [!IMPORTANT]
-> If an error occurs, or if you need to revert these changes for any reason, go to the game folder. You will find an archive named `_translator_backup_gui_screens.zip`, extract it into the game root folder and confirm replacement of the files. A more detailed instruction file, `_translator_backup_README.txt`, will also be there.
 
 > [!IMPORTANT]
 > Not all games include a font that supports the target language. The program includes a font that covers the largest possible number of languages and, in my opinion, is suitable for a text-based game. If you do not like the included font, choose another font that you prefer (the section below explains where to put fonts) and click «Update Fonts, Enable Language» again.
