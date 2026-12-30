@@ -4,31 +4,56 @@
 
 ## Quick Translation Setup
 
-Click on the image to enlarge:
+> [!IMPORTANT]
+> Starting with version 1.5, the program launches in "light" mode by default; this is now the primary operating mode. To display all available settings, enable the "Expert mode" checkbox. The following sections will focus on explaining "Expert mode" to help you better understand how the program works.
+
+Click on the image to enlarge.
+
+### Initial Launch and Installation
 
 <p align="center">
-  <img src="RenPy-Translator_BB/images/wizard.png" width="400" alt="Wizard"> -> <img src="RenPy-Translator_BB/images/main.png" width="450" alt="Main-Window">
+  <img src="RenPy-Translator_BB/images/wizard.png" width="450" ​​alt="wizard">
 </p>
 
-0. On the first launch, start the program, check Ren'Py SDK versions 7 and 8, choose a translator according to the recommendations, and confirm the download.
-1. In the program window, select the game folder.
+1. Extract the program archive into a separate folder.
+2. Run `RenPy_Translator.bat`.
+3. Follow the instructions in the "Installation Wizard" that appears: select the components you need (Ren'Py SDK, LibreTranslate, Gemma 4, Llama.cpp) and agree to their installation. Descriptions of what each component is for and which one is best suited for a particular purpose are provided directly within the installation wizard.
+
+### Easy Mode
+
+<p align="center">
+  <img src="RenPy-Translator_BB/images/easy-mode.png" width="450" alt="easy-mode">
+</p>
+
+Once all necessary components have been installed via the setup wizard, the program's main window will open. To begin translating a game, follow these steps:
+1. In the «Game Folder» field, click «Browse…».
+2. Select the game's root folder.
+3. Select the «Original Language» (the game's current language).
+4. Select the «Target Language» (the language you want to translate the game into).
+5. From the «Translator» drop-down menu, choose the translation engine to be used for localizing the game.
+6. Click the «Start Translation» button.
+7. Once the translation process is complete, launch the game and continue playing—it is now localized.
+\*. To view all available settings and customize the program further, check the «Expert Mode» box.
+
+In this mode, once the translation is finished, the program automatically updates the fonts, adds and enables the target language within the game, and closes the translation engine. When you launch the game, it will already be in the target language; no further adjustments are required. This mode effectively implements a "one-click" translation process.
+
+### Expert mode
+
+<p align="center">
+  <img src="RenPy-Translator_BB/images/main.png" width="450" alt="main">
+</p>
+
+Once all the necessary components have been installed via the setup wizard and "Expert Mode" has been enabled, an advanced program window will open, displaying all settings and parameters. To begin translating the game, follow these steps:
+1. Select the game folder in the program window.
 2. Click «Prepare Game (extract .rpa / .rpyc)».
 3. Select the source and target languages.
 4. Click «Generate Translation Files».
 5. Select and start a translator.
 6. Click «Start Translation».
-7. Once translation is complete, click «Update Fonts, Enable Language» (if you also want translated character names, check «Apply Localized Names»).
+7. Once translation is complete, click «Update Fonts, Enable Language» (if you also want translated names, check «Apply Localized Names»).
 8. Launch the game, open Settings, and enable the desired language (a new option will be available).
 
-Basic workflow, step-by-step (click on an image to enlarge):
-
-### Initial Launch and Installation
-<p align="center">
-  <img src="RenPy-Translator_BB/images/wizard.png" width="450" ​​alt="wizard">
-</p>
-1. Extract the program archive into a separate folder.
-2. Run `RenPy_Translator.bat`.
-3. Follow the instructions in the "Installation Wizard" that appears: select the required components and agree to their installation.
+Basic workflow, step-by-step:
 
 ### Select a Game
 <p align="center">
@@ -83,7 +108,7 @@ Once the translation is complete (a corresponding message will appear in the log
 
 ---
 
-## 1. First Launch and Installation
+## First Launch and Installation
 
 1. Extract the program archive into a separate folder.
 2. Run `RenPy_Translator.bat`.
@@ -97,7 +122,7 @@ Once the translation is complete (a corresponding message will appear in the log
 | LibreTranslate | *Offline* dictionary-based translation. |
 | Google Translate | No installation required. Uses Google's free translation endpoint. Works *online*. |
 
-## 2. Select a Game and Prepare Its Files
+## Select a Game and Prepare Its Files
 
 1. In the «Game folder» field, click «Browse...».
 2. Select the game's root folder or the `game` subfolder (`game\game`).
@@ -105,7 +130,7 @@ Once the translation is complete (a corresponding message will appear in the log
 
 The «Delete packed .rpa files» button performs optional cleanup after extraction. It is recommended for removing the packed archives (they are no longer needed for translation or for the game to run). Use it only after completing the file preparation in step 3.
 
-## 3. Create Localization Files
+## Create Localization Files
 
 In the «Language Settings» section, select:
 
@@ -117,7 +142,7 @@ Click «Generate Translation Files». This is the recommended primary method: it
 
 The «Experimental - Create Without SDK» button is a fallback option.
 
-## 4. Choose a Translator
+## Choose a Translator
 
 Select the required option from the «Translator» list:
 
@@ -126,21 +151,21 @@ Select the required option from the «Translator» list:
 - «LibreTranslate (offline)» - click «Start LibreTranslate» and wait for the server to start. If necessary, the program will download language packages for the selected languages.
 - «Translate Gemma (offline) / Gemma 4 (offline)» - select the `.gguf` model file and the `llama.cpp` folder, then click «Start Translate Gemma» / «Start Gemma 4» and wait for the server to start.
 
-## 5. Test the Translator and Start Translation
+## Test the Translator and Start Translation
 
 1. Make sure the local server is running (if you selected LibreTranslate or a neural model).
 2. Click «Test Translator». The test should be translated in full, the "Passed / Failed" status will be displayed immediately.
 3. Leave the other checkboxes and fields at their default values. For more detailed configuration and a full description of all features, see [Translation Settings in README.md](README.md#translation-settings).
 4. Click «Start Translation» and wait for it to finish.
 
-## 6. After Translation
+## After Translation
 
 Only after the translator reports that the game has been translated, use the following features:
 
 - «Update Fonts, Enable Language» - copies fonts into the game and adds the selected language to the Settings menu. **You must click this button**, otherwise, the translation will not appear in the game.
 - «Apply Localized Names» checkbox - optional. Check it if you want character names to be translated in addition to the text itself. Uncheck it to restore the original names.
 
-## 7. Save Editor
+## Save Editor
 
 ![Save-editor](RenPy-Translator_BB/images/editor.png)
 
@@ -149,6 +174,7 @@ Only after the translator reports that the game has been translated, use the fol
 2. Find the required value in the categories below and change it (double-click the value).
 3. Save the file.
 
+Categories available for quick editing:
 - Money.
 - Resources and items.
 - Stats and skills.

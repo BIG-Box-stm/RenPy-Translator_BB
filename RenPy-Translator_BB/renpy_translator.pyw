@@ -2,28 +2,10 @@
 """
 RenPy-Translator_BB (свободная утилита)
 ------------------------------------------------
-Программа с окном для автоматического перевода уже сгенерированных
-файлов перевода Ren'Py (game/tl/<язык>/*.rpy) через Google Translate,
-DeepL или локальный LibreTranslate.
+Программа с окном для автоматического перевода игр на движке
+Ren'Py (game/tl/<язык>/*.rpy) через Google Translate, DeepL,
+LibreTranslate или локальные нейросети.
 
-Как это работает:
-1. В самой Ren'Py-игре (в меню разработчика, обычно Shift+O -> Console,
-   либо через Ren'Py SDK -> "Generate Translations", либо кнопкой
-   «Сгенерировать файлы перевода» в этом окне) нужно один раз создать
-   файлы перевода для нужного языка. После этого в папке
-   game/tl/<язык>/ появятся .rpy файлы со строками вида:
-       old "Yes"
-       new ""
-   и диалогами, где переведённая копия пока совпадает с оригиналом.
-2. Эта программа находит все такие непереведённые места и подставляет
-   туда перевод с английского на русский (или на другой выбранный язык),
-   не трогая теги {b}...{/b} и подстановки [name].
-3. Уже переведённые вручную строки не перезаписываются (если не включена
-   соответствующая галочка).
-
-Программа написана "с нуля" и не использует код каких-либо платных
-инструментов — только официальные/открытые механизмы Ren'Py и
-публичные/локальные эндпоинты переводчиков.
 """
 
 import i18n
@@ -72,9 +54,14 @@ import rpy_quarantine
 import setup_wizard
 import translate_gemma
 import ui_editor
+import ui_report
+import translation_report
+import translation_runner
+import game_preparation
+import translation_generation
 import unrpyc_manager
 
-APP_TITLE = "RenPy-Translator_BB      v1.4.1"
+APP_TITLE = "RenPy-Translator_BB      v1.5"
 
 # Небольшой набор популярных языков для "Язык оригинала"/"Язык
 # перевода". Код языка — стандартный код Google Translate. Список можно
@@ -239,7 +226,7 @@ def _libre_code(code):
 
 class _GenerateResult:
     """Результат одного запуска renpy_sdk.generate_translations() —
-    удобная обёртка, чтобы _generate_tl_worker мог организовать несколько
+    удобная обёртка, чтобы TranslationGenerationRunner.run_sdk мог организовать несколько
     попыток подряд, не полагаясь на исключения для управления потоком."""
 
     def __init__(self, ok, output_lines, silent=False):
@@ -268,12 +255,15 @@ class App(tk.Tk):
         self.fonts_bundle_dir = os.path.join(self.script_dir, "game")
         self.settings_path = os.path.join(self.script_dir, "_translator_settings.json")
         self.settings = project.load_settings(self.settings_path)
-        # Восстанавливаем размер главного окна.
+        # Размеры окна сохраняются отдельно для простого и экспертного режимов.
         try:
-            width = int(self.settings.get("window_width", 900))
-            height = int(self.settings.get("window_height", 800))
-            width = max(720, width)
-            height = max(680, height)
+            expert_saved = bool(self.settings.get("expert_mode", False))
+            width_key = "window_width_expert" if expert_saved else "window_width_simple"
+            height_key = "window_height_expert" if expert_saved else "window_height_simple"
+            width = int(self.settings.get(width_key, self.settings.get("window_width", 900) if expert_saved else 760))
+            height = int(self.settings.get(height_key, self.settings.get("window_height", 800) if expert_saved else 520))
+            width = max(720 if expert_saved else 520, width)
+            height = max(680 if expert_saved else 460, height)
             self.geometry(f"{width}x{height}")
         except (ValueError, TypeError):
             self.geometry("900x800")
@@ -297,6 +287,7 @@ class App(tk.Tk):
         self.renpy_info_var = tk.StringVar(value="")
         # «Использовать последний SDK»: намеренно не сохраняется между запусками.
         self.use_latest_sdk_var = tk.BooleanVar(value=False)
+        self.expert_mode_var = tk.BooleanVar(value=bool(self.settings.get("expert_mode", False)))
         self.src_lang_var = tk.StringVar(value=lang_display("en"))
         self.dest_lang_var = tk.StringVar(value=lang_display("ru"))
         self.overwrite_var = tk.BooleanVar(value=False)
@@ -329,7 +320,6 @@ class App(tk.Tk):
         self.gemma_ntokens_var = tk.StringVar()
         self.gemma_mtp_var = tk.StringVar()    # «Предлагать MTP токенов» у Translate Gemma
         self.gemma_url_var = tk.StringVar(value=translate_gemma.DEFAULT_URL)
-        self._gemma_stop_event = None
 
         # --- Gemma 4 (обычная LLM, одна строка за запрос, без контекста).
         # Папка llama.cpp общая с Translate Gemma (gemma_llama_folder_var),
@@ -346,6 +336,9 @@ class App(tk.Tk):
         # какие серверы запущены этой программой и с каким типом (для запроса на перезапуск).
         self.mode_var = tk.StringVar(value=mode_display(gemma_launcher.DEFAULT_MODE))
         self._server_info = {}
+        self._easy_pipeline = None
+        self._easy_state = None
+        self._easy_states = {}
         # Выбор промпта для нейросетевых движков (см. prompts.py).
         self.prompt_var = tk.StringVar(value=prompts.default_label())
         # «Учитывать пол говорящего».
@@ -363,7 +356,7 @@ class App(tk.Tk):
 
         self.log_queue = queue.Queue()
         self.worker_thread = None
-        self.translator = None
+        self._translation_runner = None
         self.stop_requested = False
         # Состояние прогноза времени (см. eta.py и _refresh_eta): момент
         # старта счётчика и последние известные (сделано, всего) строк.
@@ -468,6 +461,11 @@ class App(tk.Tk):
             row_renpy_info, text=tr("Использовать последний SDK"),
             variable=self.use_latest_sdk_var, command=self._update_renpy_info,
         ).pack(side="left", padx=(16, 0))
+        self.expert_mode_check = ttk.Checkbutton(
+            row_renpy_info, text=tr("Экспертный режим"),
+            variable=self.expert_mode_var, command=self._toggle_expert_mode,
+        )
+        self.expert_mode_check.pack(side="right")
 
         # --- Переводчик + ключ DeepL + LibreTranslate --------------------
         frame_engine = ttk.Frame(self)
@@ -769,6 +767,9 @@ class App(tk.Tk):
             # Список шрифтов — под кнопкой обновления шрифтов, по её центру, но
             # немного уже самой кнопки. Положение пересчитывается при любом
             # изменении размеров окна, поэтому он «едет» вместе с кнопкой.
+            if not self.expert_mode_var.get():
+                self.font_combo.place_forget()
+                return
             btn_w = self.update_fonts_btn.winfo_width()
             if btn_w <= 1:
                 return
@@ -816,6 +817,326 @@ class App(tk.Tk):
         self.log_text.configure(yscrollcommand=scroll.set)
         self.log_text.pack(side="left", fill="both", expand=True)
         scroll.pack(side="left", fill="y")
+
+        # Упрощённый экран использует те же переменные и обработчики, что и
+        # экспертный: смена режима не сбрасывает выбранные игру и параметры.
+        self._shared_widgets = [row_status, self.progress, row_log_header, log_frame]
+        self._expert_widgets = [w for w in self.winfo_children() if w not in self._shared_widgets]
+        self._expert_pack_options = [
+            (w, w.pack_info()) for w in self._expert_widgets if w.winfo_manager() == "pack"
+        ]
+        self._shared_pack_options = [(w, w.pack_info()) for w in self._shared_widgets]
+        self.simple_frame = ttk.Frame(self)
+        self._build_simple_ui()
+        self._toggle_expert_mode(initial=True)
+
+    def _build_simple_ui(self):
+        pad = {"padx": 4, "pady": 4}
+        top = ttk.Frame(self.simple_frame)
+        top.pack(fill="x", **pad)
+        ttk.Button(top, text=tr("Редактор сохранений"), command=self._open_save_editor,
+                   state="disabled" if not self.project_path.get() else "normal").pack(side="left", expand=True, padx=(12, 0))
+        ttk.Button(top, text=tr("Мастер установки"), command=self._open_wizard).pack(side="left", expand=True)
+        simple_ui_lang = ttk.Combobox(top, textvariable=self.ui_lang_var, state="readonly", width=17,
+                                      values=[name for name, _c in i18n.UI_LANGUAGES])
+        simple_ui_lang.pack(side="right")
+        ttk.Label(top, text="Language / Язык / 语言 / Idioma:").pack(side="right", padx=(0, 6))
+        simple_ui_lang.bind("<<ComboboxSelected>>", self._on_ui_language_selected)
+        ttk.Label(self.simple_frame, text=tr("Папка игры:")).pack(anchor="w", padx=8)
+        path_row = ttk.Frame(self.simple_frame)
+        path_row.pack(fill="x", padx=8, pady=(0, 4))
+        ttk.Entry(path_row, textvariable=self.project_path).pack(side="left", fill="x", expand=True)
+        ttk.Button(path_row, text=tr("Обзор..."), command=self._choose_folder).pack(side="left", padx=(6, 0))
+        self.simple_expert_check = ttk.Checkbutton(
+            self.simple_frame, text=tr("Экспертный режим"), variable=self.expert_mode_var,
+            command=self._toggle_expert_mode,
+        )
+        self.simple_expert_check.pack(anchor="e", padx=8, pady=(0, 2))
+        controls = ttk.Frame(self.simple_frame)
+        controls.pack(fill="x", padx=8, pady=(4, 8))
+        languages = ttk.LabelFrame(controls, text=tr("Настройки языка"))
+        languages.pack(side="left", fill="both", expand=True, padx=(0, 8))
+        engine = ttk.LabelFrame(controls, text=tr("Переводчик:"))
+        engine.pack(side="left", fill="both", expand=True)
+        lang_row = ttk.Frame(languages)
+        lang_row.pack(fill="x", padx=6, pady=6)
+        for label, variable in ((tr("Язык оригинала:"), self.src_lang_var),
+                                (tr("Язык перевода:"), self.dest_lang_var)):
+            cell = ttk.Frame(lang_row)
+            cell.pack(side="left", fill="x", expand=True, padx=4)
+            ttk.Label(cell, text=label).pack(anchor="w")
+            combo = ttk.Combobox(cell, textvariable=variable, state="readonly", width=16, values=lang_choices())
+            combo.pack(fill="x")
+            if variable is self.dest_lang_var:
+                combo.bind("<<ComboboxSelected>>", self._on_dest_lang_changed)
+        self.simple_engine_combo = ttk.Combobox(engine, textvariable=self.engine_var, state="readonly",
+                                                values=engine_choices())
+        self.simple_engine_combo.pack(fill="x", padx=6, pady=2)
+        self.simple_engine_combo.bind("<<ComboboxSelected>>", self._on_engine_changed)
+        self.simple_save_editor_btn = top.winfo_children()[0]
+        buttons = ttk.Frame(engine)
+        buttons.pack(anchor="center", padx=6, pady=(2, 6))
+        self.simple_start_btn = ttk.Button(buttons, text=tr("Начать перевод"), command=self._start_simple)
+        self.simple_start_btn.pack(side="left")
+        self.simple_stop_btn = ttk.Button(buttons, text=tr("Остановить"), command=self._stop, state="disabled")
+        self.simple_stop_btn.pack(side="left", padx=6)
+
+    def _toggle_expert_mode(self, initial=False):
+        expert = bool(self.expert_mode_var.get())
+        if not initial:
+            old_suffix = "simple" if expert else "expert"
+            self.settings[f"window_width_{old_suffix}"] = max(1, self.winfo_width())
+            self.settings[f"window_height_{old_suffix}"] = max(1, self.winfo_height())
+        for widget in self._expert_widgets:
+            manager = widget.winfo_manager()
+            if manager == "pack":
+                widget.pack_forget()
+            elif manager == "place":
+                widget.place_forget()
+        for widget in self._shared_widgets:
+            widget.pack_forget()
+        if expert:
+            self.simple_frame.pack_forget()
+            for widget, options in self._expert_pack_options:
+                widget.pack(**options)
+            self.minsize(720, 680)
+            self._on_engine_changed()
+            self._refresh_fonts()
+        else:
+            self.simple_frame.pack(fill="x")
+            self.minsize(520, 460)
+            self.simple_save_editor_btn.configure(state="normal" if self.game_dir else "disabled")
+        for widget, options in self._shared_pack_options:
+            widget.pack(**options)
+        suffix = "expert" if expert else "simple"
+        width = self.settings.get(f"window_width_{suffix}", 900 if expert else 760)
+        height = self.settings.get(f"window_height_{suffix}", 800 if expert else 520)
+        self.geometry(f"{max(720 if expert else 520, int(width))}x{max(680 if expert else 460, int(height))}")
+        self._save_settings() if not initial else None
+
+    def _start_simple(self):
+        """Оркестрация простого режима; экспертный запуск остаётся прежним."""
+        if self.worker_thread is not None and self.worker_thread.is_alive():
+            return
+        self.stop_requested = False
+        if not self.game_dir:
+            messagebox.showerror(tr("Ошибка"), tr("Сначала выберите папку игры."))
+            return
+        key = (os.path.normcase(os.path.abspath(self.game_dir)), self.lang_code_var.get().strip())
+        self._easy_state = self._easy_states.setdefault(
+            key, {"key": key, "prepared": False, "generated": False,
+                 "server_started": False, "pass": 0})
+        self._easy_pipeline = self._easy_state
+        self._easy_pipeline.update(marker=self.marker_var.get(), overwrite=self.overwrite_var.get(),
+                                   use_cache=self.use_cache_var.get())
+        self.simple_start_btn.configure(state="disabled")
+        self.simple_stop_btn.configure(state="normal")
+        self.overwrite_var.set(False)
+        self.use_cache_var.set(True)
+        self._save_settings()
+        if not self._easy_pipeline["prepared"]:
+            self._log(tr("Шаг 1/5: подготовка игры."))
+            self._start_prepare()
+        elif not self._easy_pipeline["generated"]:
+            self._easy_after_prepare()
+        elif self._easy_pipeline["pass"] is not None:
+            self._easy_after_generation(resume=True)
+
+    def _easy_state_for_current(self):
+        if not self.game_dir:
+            return None
+        key = (os.path.normcase(os.path.abspath(self.game_dir)), self.lang_code_var.get().strip())
+        state = self._easy_states.setdefault(
+            key, {"key": key, "prepared": False, "generated": False,
+                  "server_started": False, "pass": 0})
+        self._easy_state = state
+        return state
+
+    def _easy_after_prepare(self):
+        """Генерация языковых файлов тем же SDK worker'ом, что в экспертном режиме."""
+        sdk_dir, sdk_info = self._resolve_sdk_dir()
+        if not sdk_dir:
+            choice = messagebox.askyesnocancel(
+                tr("Не найден Ren'Py SDK"),
+                tr("SDK недоступен. Да — открыть мастер установки SDK. Нет — создать файлы встроенным экспериментальным генератором."),
+            )
+            if choice is None:
+                self._easy_pause()
+                return
+            if choice:
+                self._easy_pause()
+                self._open_wizard()
+                return
+            self._easy_start_experimental()
+            return
+        self._log(sdk_info)
+        self.status_var.set(tr("Шаг 2/5: генерация файлов перевода через Ren'Py SDK..."))
+        project_dir = game_patcher.project_root_of(self.game_dir)
+        runner = self._make_translation_generation_runner()
+        threading.Thread(
+            target=runner.run_sdk,
+            args=(sdk_dir, self.lang_code_var.get().strip(), project_dir), daemon=True,
+        ).start()
+
+    def _easy_start_experimental(self):
+        self.status_var.set(tr("Шаг 2/5: экспериментальная генерация файлов перевода..."))
+        runner = self._make_translation_generation_runner()
+        threading.Thread(
+            target=runner.run_experimental,
+            args=(self.game_dir, self.lang_code_var.get().strip(),
+                  os.path.join(self.game_dir, "tl", self.lang_code_var.get().strip()),
+                  game_patcher.project_root_of(self.game_dir)), daemon=True,
+        ).start()
+
+    def _easy_after_generation(self, resume=False):
+        lang_dir = os.path.join(self.game_dir, "tl", self.lang_code_var.get().strip())
+        if not project.find_rpy_files(lang_dir):
+            self._log(tr("Языковые файлы не найдены; пробую встроенный экспериментальный генератор."))
+            self._easy_start_experimental()
+            return
+        engine = self._current_engine_key()
+        if engine in ("gemma", "gemma4"):
+            model_var = self.gemma_model_path_var if engine == "gemma" else self.gemma4_model_path_var
+            if not self.gemma_llama_folder_var.get().strip() or not model_var.get().strip():
+                if not self._easy_ask_model_paths(engine):
+                    self._easy_pause()
+                    return
+            existing = self._server_info.get(engine)
+            running = existing and existing.get("proc") and existing["proc"].poll() is None
+            started = True if running else (self._start_launch_gemma4() if engine == "gemma4" else self._start_launch_gemma())
+            if started:
+                self._easy_pipeline["server_started"] = True
+                self._easy_wait_for_server(engine)
+            else:
+                self._easy_pause()
+            return
+        if engine == "libretranslate":
+            existing = self._server_info.get(engine)
+            running = existing and existing.get("proc") and existing["proc"].poll() is None
+            if not running:
+                self._start_launch_libretranslate()
+            self._easy_pipeline["server_started"] = True
+            self._easy_wait_for_server(engine)
+            return
+        self._easy_start_translation_pass(0)
+
+    def _easy_ask_model_paths(self, engine):
+        model_var = self.gemma_model_path_var if engine == "gemma" else self.gemma4_model_path_var
+        dlg = tk.Toplevel(self)
+        dlg.title(tr("Настройка локальной модели"))
+        dlg.transient(self)
+        dlg.grab_set()
+        folder_var = tk.StringVar(value=self.gemma_llama_folder_var.get())
+        model_path_var = tk.StringVar(value=model_var.get())
+        body = ttk.Frame(dlg, padding=12); body.pack(fill="both", expand=True)
+        ttk.Label(body, text=tr("Папка llama.cpp:")).grid(row=0, column=0, sticky="w")
+        ttk.Entry(body, textvariable=folder_var, width=52).grid(row=1, column=0, sticky="ew")
+        ttk.Button(body, text=tr("Обзор..."), command=lambda: folder_var.set(filedialog.askdirectory() or folder_var.get())).grid(row=1, column=1, padx=6)
+        ttk.Label(body, text=tr("Модель Gemma .gguf:")).grid(row=2, column=0, sticky="w", pady=(8, 0))
+        ttk.Entry(body, textvariable=model_path_var, width=52).grid(row=3, column=0, sticky="ew")
+        ttk.Button(body, text=tr("Обзор..."), command=lambda: model_path_var.set(filedialog.askopenfilename(filetypes=[(tr("Модели GGUF"), "*.gguf"), (tr("Все файлы"), "*.*")]) or model_path_var.get())).grid(row=3, column=1, padx=6)
+        result = {"ok": False}
+        def accept():
+            if not os.path.isdir(folder_var.get()) or not os.path.isfile(model_path_var.get()):
+                messagebox.showerror(tr("Ошибка"), tr("Укажите существующую папку llama.cpp и файл модели .gguf."), parent=dlg)
+                return
+            self.gemma_llama_folder_var.set(folder_var.get())
+            model_var.set(model_path_var.get())
+            result["ok"] = True
+            dlg.destroy()
+        ttk.Button(body, text=tr("Продолжить"), command=accept).grid(row=4, column=0, sticky="w", pady=(10, 0))
+        ttk.Button(body, text=tr("Отмена"), command=dlg.destroy).grid(row=4, column=1, sticky="e", pady=(10, 0))
+        body.columnconfigure(0, weight=1)
+        self.wait_window(dlg)
+        return result["ok"]
+
+    def _easy_wait_for_server(self, engine):
+        self.status_var.set(tr("Шаг 3/5: жду готовности переводчика..."))
+        url = (self.gemma_url_var.get() if engine == "gemma" else
+               self.gemma4_url_var.get() if engine == "gemma4" else self.libre_url_var.get()).strip().rstrip("/")
+        def poll():
+            deadline = time.monotonic() + 900
+            launch_grace = time.monotonic() + 45
+            endpoint = url + ("/languages" if engine == "libretranslate" else "/health")
+            while time.monotonic() < deadline:
+                info = self._server_info.get(engine)
+                if (info and info.get("proc") and info["proc"].poll() is not None
+                        and time.monotonic() >= launch_grace):
+                    self.log_queue.put(("__EASY_ERROR__", tr("Сервер переводчика завершился до сообщения готовности.")))
+                    return
+                try:
+                    with urllib.request.urlopen(endpoint, timeout=3):
+                        self.log_queue.put("__EASY_SERVER_READY__")
+                        return
+                except Exception:
+                    time.sleep(1)
+            self.log_queue.put(("__EASY_ERROR__", tr("Переводчик не сообщил о готовности за 15 минут.")))
+        threading.Thread(target=poll, daemon=True).start()
+
+    def _easy_start_translation_pass(self, pass_index):
+        self._easy_pipeline["pass"] = pass_index
+        self.marker_var.set("{tag{N}}" if pass_index == 0 else "@@{N}@@")
+        self.overwrite_var.set(False)
+        self.use_cache_var.set(True)
+        self._log(tr("Шаг 4/5: перевод, проход {0}.").format(pass_index + 1))
+        self._start()
+
+    def _easy_finish(self):
+        self.status_var.set("")
+        if self._easy_pipeline is not None:
+            self.marker_var.set(self._easy_pipeline.get("marker", self.marker_var.get()))
+            self.overwrite_var.set(self._easy_pipeline.get("overwrite", False))
+            self.use_cache_var.set(self._easy_pipeline.get("use_cache", True))
+        info = self._server_info.pop(self._current_engine_key(), None)
+        if info and info.get("proc") and info["proc"].poll() is None:
+            gemma_launcher.stop_process(info["proc"])
+        self._easy_pipeline = None
+        self.start_btn.configure(state="normal")
+        if hasattr(self, "simple_start_btn"):
+            self.simple_start_btn.configure(state="normal")
+            self.simple_stop_btn.configure(state="disabled")
+        self._save_settings()
+
+    def _easy_pause(self):
+        """Keep completed stages and stop our local server for a clean resume."""
+        if self._easy_pipeline is not None:
+            self.marker_var.set(self._easy_pipeline.get("marker", self.marker_var.get()))
+            self.overwrite_var.set(self._easy_pipeline.get("overwrite", False))
+            self.use_cache_var.set(self._easy_pipeline.get("use_cache", True))
+        engine = self._current_engine_key()
+        info = self._server_info.pop(engine, None)
+        if info and info.get("proc") and info["proc"].poll() is None:
+            gemma_launcher.stop_process(info["proc"])
+        if self._easy_state is not None:
+            self._easy_state["server_started"] = False
+        self._easy_pipeline = None
+        self.simple_start_btn.configure(state="normal")
+        self.simple_stop_btn.configure(state="disabled")
+        self.status_var.set(tr("Перевод остановлен. Нажмите «Начать перевод», чтобы продолжить."))
+        self._save_settings()
+
+    def _easy_finish_translation(self, pending_report):
+        self.status_var.set(tr("Шаг 5/5: применяю шрифт и завершаю проверки..."))
+        info = self._server_info.pop(self._current_engine_key(), None)
+        if info and info.get("proc") and info["proc"].poll() is None:
+            gemma_launcher.stop_process(info["proc"])
+        lang = self.lang_code_var.get().strip()
+        self._refresh_fonts(reset_to_default=True)
+        user_font = self._selected_user_font()
+        def finish_worker():
+            try:
+                result = game_patcher.apply_all(
+                    self.fonts_bundle_dir, self.game_dir, lang, log=self._log,
+                    user_font=user_font,
+                )
+                game_patcher.write_default_language(self.game_dir, lang, self._log)
+                self._fix_tl_ids(lang)
+                if "error" in result.values():
+                    self._log(tr("Шрифт применён с замечаниями; см. журнал."))
+            except Exception as exc:
+                self._log(tr("Не удалось автоматически применить шрифт: {0}").format(exc))
+            self.log_queue.put(("__EASY_FINAL_REPORT__", pending_report))
+        threading.Thread(target=finish_worker, daemon=True).start()
 
     # ------------------------------------------------------------------
     # Действия пользователя
@@ -1136,6 +1457,8 @@ class App(tk.Tk):
         self.update_fonts_btn.configure(state="normal" if self.game_dir else "disabled")
         self.delete_rpa_btn.configure(state="normal" if self.game_dir else "disabled")
         self.save_editor_btn.configure(state="normal" if self.game_dir else "disabled")
+        if hasattr(self, "simple_save_editor_btn"):
+            self.simple_save_editor_btn.configure(state="normal" if self.game_dir else "disabled")
 
         # Папка game/tl создаётся самим Ren'Py SDK («Сгенерировать файлы
         # перевода») — при первом выборе папки игры её вполне ожидаемо ещё
@@ -1305,11 +1628,12 @@ class App(tk.Tk):
         for w in (self.gemma4_url_label, self.gemma4_url_entry, self.launch_gemma4_cell):
             w.grid() if show_gemma4 else w.grid_remove()
 
-        if show_gemma:
+        expert_mode = bool(self.expert_mode_var.get())
+        if show_gemma and expert_mode:
             self.group_gemma.pack(fill="x", padx=8, pady=6, before=self.frame_groups)
         else:
             self.group_gemma.pack_forget()
-        if show_gemma4:
+        if show_gemma4 and expert_mode:
             self.group_gemma4.pack(fill="x", padx=8, pady=6, before=self.frame_groups)
         else:
             self.group_gemma4.pack_forget()
@@ -1342,6 +1666,9 @@ class App(tk.Tk):
             self.batch_defaults_label.configure(text="")
         else:
             self._refresh_defaults_hint()
+        if hasattr(self, "simple_frame") and not self.expert_mode_var.get():
+            self.group_gemma.pack_forget()
+            self.group_gemma4.pack_forget()
 
     def _refresh_defaults_hint(self):
         """Подсказка «по умолчанию» под полями пачки/задержки. У Google она
@@ -1412,8 +1739,33 @@ class App(tk.Tk):
                     continue
                 if msg == "__DONE__":
                     self._on_finished()
+                    pending = getattr(self, "_pending_translation_report", None)
+                    self._pending_translation_report = None
+                    if self._easy_pipeline is not None:
+                        if pending:
+                            self._easy_pipeline["last_report"] = pending[0]
+                            previous = self._easy_pipeline.get("stats") or {}
+                            self._easy_pipeline["stats"] = {
+                                key: previous.get(key, 0) + pending[1].get(key, 0)
+                                for key in set(previous) | set(pending[1])
+                            }
+                        if self.stop_requested:
+                            self._easy_pause()
+                        elif self._easy_pipeline.get("pass") == 0:
+                            self._easy_start_translation_pass(1)
+                        else:
+                            combined = (self._easy_pipeline.get("last_report"),
+                                        self._easy_pipeline.get("stats", {})) if pending else None
+                            self._easy_finish_translation(combined)
+                    elif pending:
+                        report, stats = pending
+                        ui_report.TranslationReport(
+                            self, report, stats, self._open_editor, self._start_update_fonts)
                     continue
                 if msg == "__PREPARE_DONE__":
+                    state = self._easy_state_for_current()
+                    if state is not None:
+                        state["prepared"] = True
                     self.prepare_btn.configure(state="normal" if self.game_dir else "disabled")
                     self.generate_tl_btn.configure(state="normal" if self.game_dir else "disabled")
                     self.generate_tl_experimental_btn.configure(state="normal" if self.game_dir else "disabled")
@@ -1421,8 +1773,17 @@ class App(tk.Tk):
                     self.delete_rpa_btn.configure(state="normal" if self.game_dir else "disabled")
                     self.start_btn.configure(state="normal")
                     self.status_var.set("")
+                    if self._easy_pipeline is not None:
+                        if self.stop_requested:
+                            self._easy_pause()
+                        else:
+                            self._easy_pipeline["prepared"] = True
+                            self._easy_after_prepare()
                     continue
                 if msg == "__GENERATE_TL_DONE__":
+                    state = self._easy_state_for_current()
+                    if state is not None:
+                        state["generated"] = True
                     self.prepare_btn.configure(state="normal" if self.game_dir else "disabled")
                     self.generate_tl_btn.configure(state="normal" if self.game_dir else "disabled")
                     self.generate_tl_experimental_btn.configure(state="normal" if self.game_dir else "disabled")
@@ -1431,6 +1792,32 @@ class App(tk.Tk):
                     self.start_btn.configure(state="normal")
                     self.status_var.set("")
                     self._refresh_project_dirs(show_warnings=False)
+                    if self._easy_pipeline is not None:
+                        if self.stop_requested:
+                            self._easy_pause()
+                        else:
+                            self._easy_pipeline["generated"] = True
+                            self._easy_after_generation()
+                    continue
+                if msg == "__EASY_SERVER_READY__":
+                    if self._easy_pipeline is not None and not self.stop_requested:
+                        self._easy_start_translation_pass(self._easy_pipeline.get("pass", 0))
+                    elif self._easy_pipeline is not None:
+                        self._easy_pause()
+                    continue
+                if isinstance(msg, tuple) and msg[0] == "__EASY_ERROR__":
+                    messagebox.showerror(tr("Ошибка"), msg[1])
+                    self._easy_pause()
+                    continue
+                if isinstance(msg, tuple) and msg[0] == "__EASY_FINAL_REPORT__":
+                    pending = msg[1]
+                    self._easy_finish()
+                    if pending:
+                        report, stats = pending
+                        ui_report.TranslationReport(
+                            self, report, stats, self._open_editor, self._start_update_fonts,
+                            show_actions=False,
+                        )
                     continue
                 if msg == "__UPDATE_FONTS_DONE__":
                     self.prepare_btn.configure(state="normal" if self.game_dir else "disabled")
@@ -1542,7 +1929,16 @@ class App(tk.Tk):
         self._editor = ui_editor.EditorWindow(
             self, lang_dir, lang_folder, log=self._log,
             dest_code=lang_code(self.dest_lang_var.get(), "ru"),
-            export_dir=self.script_dir, prompt_loader=self._export_prompt)
+            export_dir=self.script_dir, prompt_loader=self._export_prompt,
+            initial_size=(self.settings.get("editor_width", 1300),
+                          self.settings.get("editor_height", 650)),
+            on_geometry_save=self._save_editor_geometry)
+
+    def _save_editor_geometry(self, width, height):
+        self._save_settings()
+        self.settings["editor_width"] = max(900, int(width))
+        self.settings["editor_height"] = max(480, int(height))
+        project.save_settings(self.settings_path, self.settings)
 
     def _editor_open(self):
         w = getattr(self, "_editor", None)
@@ -1774,15 +2170,18 @@ class App(tk.Tk):
                 return
 
             self.stop_requested = False
+            runner = self._make_translation_runner(src_code, dest_code)
+            self._translation_runner = runner
             self.start_btn.configure(state="disabled")
             self.stop_btn.configure(state="normal")
             self.progress.configure(maximum=len(files), value=0)
-            self.log_text.delete("1.0", "end")
+            if self._easy_pipeline is None:
+                self.log_text.delete("1.0", "end")
 
             overwrite = self.overwrite_var.get()
 
             self.worker_thread = threading.Thread(
-                target=self._worker_gemma,
+                target=runner.run_translate_gemma,
                 args=(lang_dir, files, overwrite, gemma_url, gemma_np, gemma_n_predict,
                       ctx_prompt, no_ctx_prompt),
                 daemon=True,
@@ -1930,16 +2329,19 @@ class App(tk.Tk):
             return
 
         self.stop_requested = False
+        runner = self._make_translation_runner(src_code, dest_code)
+        self._translation_runner = runner
         self.start_btn.configure(state="disabled")
         self.stop_btn.configure(state="normal")
         self.progress.configure(maximum=len(files), value=0)
-        self.log_text.delete("1.0", "end")
+        if self._easy_pipeline is None:
+            self.log_text.delete("1.0", "end")
 
         overwrite = self.overwrite_var.get()
         use_cache = self.use_cache_var.get()
 
         self.worker_thread = threading.Thread(
-            target=self._worker,
+            target=runner.run_standard,
             args=(lang_dir, files, src_code, dest_code, overwrite, use_cache,
                   "gemma4" if hard_gemma else engine,
                   google_key if engine == "google" else deepl_key,
@@ -1948,18 +2350,44 @@ class App(tk.Tk):
         )
         self.worker_thread.start()
 
+    def _make_translation_runner(self, source_code=None, dest_code=None):
+        return translation_runner.TranslationRunner(
+            game_dir=self.game_dir,
+            settings=self.settings,
+            log_queue=self.log_queue,
+            log=self._log,
+            log_gap=self._log_gap,
+            fix_tl_ids=self._fix_tl_ids,
+            prepare_report=self._prepare_translation_report,
+            source_code=source_code,
+            dest_code=dest_code,
+        )
+
     def _stop(self):
         self.stop_requested = True
-        if self.translator:
-            self.translator.stop()
-        if self._gemma_stop_event is not None:
-            self._gemma_stop_event.set()
+        if self._translation_runner is not None:
+            self._translation_runner.request_stop()
         self._log(tr("Останавливаю..."))
 
     def _on_finished(self):
+        self._translation_runner = None
         self.start_btn.configure(state="normal")
         self.stop_btn.configure(state="disabled")
         self._reset_eta()
+
+    def _prepare_translation_report(self, lang_dir, stats):
+        """Build the final report off the UI thread after a complete run."""
+        if self.stop_requested or not self.game_dir:
+            return
+        self._log(tr("Запускаю итоговые проверки перевода и Ren’Py Lint..."))
+        try:
+            report = translation_report.build_report(
+                os.path.dirname(os.path.normpath(self.game_dir)), self.game_dir, lang_dir,
+                self.script_dir, log=self._log)
+            self._pending_translation_report = (report, stats)
+            self._log(tr("Итоговые проверки завершены."))
+        except Exception as exc:
+            self._log(tr("Не удалось подготовить итоговый отчёт: {0}").format(exc))
 
     def _start_prepare(self):
         if not self.game_dir:
@@ -1978,6 +2406,8 @@ class App(tk.Tk):
                 ),
             )
             if not ok:
+                if self._easy_pipeline is not None:
+                    self._easy_finish()
                 return
 
         self.prepare_btn.configure(state="disabled")
@@ -1986,12 +2416,17 @@ class App(tk.Tk):
         self.update_fonts_btn.configure(state="disabled")
         self.delete_rpa_btn.configure(state="disabled")
         self.start_btn.configure(state="disabled")
-        self.log_text.delete("1.0", "end")
+        if self._easy_pipeline is None:
+            self.log_text.delete("1.0", "end")
         self.status_var.set(tr("Подготовка игры..."))
         clobber = self.clobber_var.get()
-        threading.Thread(
-            target=self._prepare_worker, args=(need_unrpyc, clobber), daemon=True,
-        ).start()
+        runner = game_preparation.GamePreparationRunner(
+            game_dir=self.game_dir, tools_dir=self.tools_dir, log_queue=self.log_queue,
+            log=self._log, log_gap=self._log_gap,
+            announce=self._announce_long_operation, save_rpa_list=self._save_rpa_list,
+            auto_delete_rpa=self._easy_pipeline is not None,
+        )
+        threading.Thread(target=runner.run, args=(need_unrpyc, clobber), daemon=True).start()
 
     def _save_rpa_list(self):
         """Перед распаковкой запоминает, какие .rpa лежат в игре (файл в корне игры) —
@@ -2063,100 +2498,6 @@ class App(tk.Tk):
         if plan["partial"] and len(to_delete) == len(plan["ok"]):
             self._log(tr("Архивы с неполной распаковкой оставлены: {0}.").format(len(plan["partial"])))
 
-    def _prepare_worker(self, need_unrpyc, clobber):
-        self._announce_long_operation()
-        try:
-            self._save_rpa_list()
-            self._log_gap()
-            self._log(tr("Ищу и распаковываю архивы .rpa..."))
-            n_archives, n_files = rpa_tools.extract_all(self.game_dir, log=self._log)
-            if n_archives:
-                self._log(
-                    tr("Распаковано архивов: {0}, файлов внутри — {1}.")
-                    .format(n_archives, n_files)
-                )
-
-            self._log_gap()
-            if need_unrpyc:
-                unrpyc_manager.download(self.tools_dir, log=self._log)
-
-            self._log_gap()
-            self._log(tr("Раскомпилирую .rpyc в читаемый .rpy (unrpyc)..."))
-            result = unrpyc_manager.decompile_all(
-                self.game_dir, self.tools_dir, log=self._log, clobber=clobber,
-            )
-
-            self._log("")
-            real_created = result.get("real_created", 0)
-            real_pre = result.get("real_pre_existing", 0)
-            real_missing = result.get("real_still_missing", 0)
-            if clobber:
-                self._log(
-                    tr("Перезаписано (пересоздано из .rpyc) файлов: {0}.")
-                    .format(real_created if real_created else result.get("reported_processed", "?"))
-                )
-            elif real_created > 0:
-                self._log(
-                    tr("Реально раскомпилировано новых файлов: {0}{1}. (Собственная "
-                    "сводка unrpyc выше может показывать другие числа — она "
-                    "иногда путается при параллельной раскомпиляции, эта "
-                    "строка посчитана программой отдельно, простым сравнением "
-                    "файлов до и после запуска.)").format(
-                        real_created,
-                        tr(" (уже было готово раньше: {0})").format(real_pre) if real_pre else "",
-                    )
-                )
-            elif real_pre > 0:
-                self._log(
-                    tr("Раскомпилировать было нечего: все {0} файлов .rpyc уже "
-                    "имели рядом читаемый .rpy — так бывает, некоторые игры "
-                    "распространяются без обфускации исходников. Программа "
-                    "их не трогала, это нормально, если только вы не хотите "
-                    "принудительно перегенерировать их заново — тогда "
-                    "включите галочку «Перезаписать уже раскомпилированные "
-                    ".rpy (--clobber)» выше и запустите подготовку ещё раз.")
-                    .format(real_pre)
-                )
-            if real_missing:
-                self._log(
-                    tr("Внимание: {0} файлов .rpyc так и не получили .rpy — "
-                    "посмотрите сообщения об ошибках выше в журнале unrpyc "
-                    "(такое бывает на отдельных повреждённых или "
-                    "нестандартных .rpyc).")
-                    .format(real_missing)
-                )
-            # Профилактика: unrpyc на Windows пишет файлы с переносами CRLF, а Ren'Py 7 не склеивает
-            # строки, если после «\\» стоит CRLF (длинные кортежи ломали создание файлов перевода).
-            root_dir = game_patcher.project_root_of(self.game_dir)
-            n_crlf = rpy_autofix.normalize_tree(
-                self.game_dir,
-                backup=lambda paths: game_patcher.backup_files(root_dir, paths, log=self._log) is not None,
-                log=self._log)
-            if n_crlf:
-                self._log(tr("Исправлено файлов .rpy с переносами CRLF после «\\»: {0}.").format(n_crlf))
-            self._log("")
-            ren_conflicts = unrpyc_manager.find_and_remove_ren_py_conflicts(
-                self.game_dir, log=self._log
-            )
-            if ren_conflicts:
-                self._log(
-                    tr("Обнаружены и удалены конфликтующие файлы _ren.py "
-                    "(см. выше) — без этого Ren'Py отказался бы "
-                    "запускать игру.")
-                )
-
-            self._log(
-                tr("Готово. Теперь можно сгенерировать файлы перевода: "
-                "кнопкой «Сгенерировать файлы перевода» выше (нужен Ren'Py SDK в "
-                "папке «tools\\RenPy SDK» рядом с программой), либо вручную через меню "
-                "разработчика в игре.")
-            )
-        except (rpa_tools.RpaError, unrpyc_manager.UnrpycError) as e:
-            self._log(tr("ОШИБКА: {0}").format(e))
-        except Exception as e:
-            self._log(tr("Неожиданная ошибка при подготовке игры: {0}").format(e))
-        finally:
-            self.log_queue.put("__PREPARE_DONE__")
 
     # ------------------------------------------------------------------
     # Сохранение настроек между запусками
@@ -2183,6 +2524,7 @@ class App(tk.Tk):
             "gender": self.gender_var, "gemma_hard": self.gemma_hard_var,
             "player_female": self.player_female_var,
             "remember_keys": self.remember_keys_var,
+            "expert_mode": self.expert_mode_var,
         }
 
     _KEY_VARS = (("deepl_key", "deepl_key_var"), ("google_key", "google_key_var"),
@@ -2197,8 +2539,13 @@ class App(tk.Tk):
                 self.settings[key] = var.get()
             self.settings["project_path"] = self.project_path.get().strip()
             # Сохраняем текущие размеры главного окна.
-            self.settings["window_width"] = self.winfo_width()
-            self.settings["window_height"] = self.winfo_height()
+            width = max(1, self.winfo_width())
+            height = max(1, self.winfo_height())
+            self.settings["window_width"] = width
+            self.settings["window_height"] = height
+            suffix = "expert" if self.expert_mode_var.get() else "simple"
+            self.settings[f"window_width_{suffix}"] = width
+            self.settings[f"window_height_{suffix}"] = height
             # То, что на экране зависит от языка интерфейса, хранится кодами/именами
             # файлов, а не показываемым текстом.
             self.settings["ui_language"] = i18n.get_language()
@@ -2768,73 +3115,37 @@ class App(tk.Tk):
         self.start_btn.configure(state="disabled")
         self.log_text.delete("1.0", "end")
         self.status_var.set(tr("Экспериментально создаю файлы перевода без SDK..."))
+        runner = self._make_translation_generation_runner()
         threading.Thread(
-            target=self._generate_tl_experimental_worker,
+            target=runner.run_experimental,
             args=(self.game_dir, renpy_lang, target_dir,
-                  game_patcher.project_root_of(self.game_dir)),
-            daemon=True,
+                  game_patcher.project_root_of(self.game_dir)), daemon=True,
         ).start()
 
-    def _generate_tl_experimental_worker(self, game_dir, renpy_lang, target_dir, project_dir):
-        self._announce_long_operation()
-        try:
-            self._experimental_generate_core(game_dir, renpy_lang, target_dir, project_dir)
-        finally:
-            self.log_queue.put("__GENERATE_TL_DONE__")
 
-    def _experimental_generate_core(self, game_dir, renpy_lang, target_dir, project_dir):
-        """Результат генератора сначала собирается во временной папке рядом с game и только
-        потом переносится целиком: пока разбор всего дерева не завершился успешно, в game
-        ничего не пишется. Повторная проверка защищает от папки, появившейся за время работы.
-        Уже существующая папка языка допускается только без файлов .rpy (например, там лежит
-        один файл имён персонажей): тогда результат переносится в неё."""
-        try:
-            self._log(tr("Запускаю экспериментальный внутренний генератор "
-                         "(язык: {0})...").format(renpy_lang))
-            # Временная папка рядом с game — на том же томе, что и game/tl: перенос на Windows
-            # это переименование, а не медленное копирование с возможной недокопированной папкой.
-            with tempfile.TemporaryDirectory(
-                prefix="universal_renpy_tl_", dir=os.path.dirname(os.path.abspath(game_dir)),
-            ) as temp_root:
-                staged_dir = os.path.join(temp_root, "generated")
-                report = renpy_tl_generator.generate(game_dir, renpy_lang, staged_dir)
-                if os.path.lexists(target_dir):
-                    if not os.path.isdir(target_dir) or project.find_rpy_files(target_dir):
-                        raise FileExistsError(
-                            tr("Папка перевода уже появилась во время генерации: {0}").format(target_dir)
-                        )
-                    for name in os.listdir(staged_dir):
-                        dst = os.path.join(target_dir, name)
-                        if os.path.lexists(dst):
-                            raise FileExistsError(
-                                tr("Папка перевода уже появилась во время генерации: {0}").format(dst)
-                            )
-                        shutil.move(os.path.join(staged_dir, name), dst)
-                else:
-                    os.makedirs(os.path.dirname(os.path.abspath(target_dir)), exist_ok=True)
-                    shutil.move(staged_dir, target_dir)
-
-            self._log("")
-            self._log(
-                tr("Готово без SDK: файлов — {0}, диалогов — {1}, строк интерфейса — {2}.")
-                .format(len(report.files), report.dialogue_count, report.string_count)
-            )
-            if report.warnings:
-                # Почти все такие предупреждения — пути к ресурсам или данные Python, которые
-                # сознательно не считаются текстом для перевода; построчный список на больших
-                # играх занимает сотни строк и делает успешный запуск похожим на сбой.
-                self._log(
-                    tr("  Диагностика: в {0} файлах есть нераспознанные строки "
-                       "с кавычками. Они не были добавлены в перевод; обычно это "
-                       "пути к ресурсам или программный код.").format(len(report.warnings))
-                )
-            self._extract_character_names_step(project_dir, renpy_lang)
-        except Exception as e:
-            self._log(tr("Экспериментальный генератор не создал файлы: {0}").format(e))
 
     # ------------------------------------------------------------------
     # SDK ничего не создал (игра с проверкой клиента магазина): два запасных способа
     # ------------------------------------------------------------------
+    def _make_translation_generation_runner(self):
+        return translation_generation.TranslationGenerationRunner(
+            log_queue=self.log_queue, log=self._log, log_gap=self._log_gap,
+            announce=self._announce_long_operation,
+            run_generate_once=self._run_generate_translations_once,
+            handle_silent_failure=self._handle_silent_sdk_failure,
+            extract_names=self._extract_character_names_step,
+            fix_tl_ids=self._fix_tl_ids,
+        )
+
+    def _experimental_generate_core(self, game_dir, renpy_lang, target_dir, project_dir):
+        return translation_generation._generate_experimental_core(
+            game_dir, renpy_lang, target_dir, project_dir,
+            log=self._log, extract_names=self._extract_character_names_step,
+        )
+
+    def _restore_quarantine_leftovers(self, project_dir):
+        return translation_generation.restore_quarantine_leftovers(project_dir, self._log)
+
     def _handle_silent_sdk_failure(self, project_dir, renpy_lang):
         self._log("")
         self._log(tr("Возможно, у игры есть защита: она завершает работу, если запущена не из клиента "
@@ -3040,209 +3351,13 @@ class App(tk.Tk):
         # берём её родителя (иначе SDK не найдёт игру, а пути ошибок вида
         # "game/x.rpy" в автоисправлении склеились бы с уже имеющимся "game").
         project_dir = game_patcher.project_root_of(self.game_dir)
+        runner = self._make_translation_generation_runner()
         threading.Thread(
-            target=self._generate_tl_worker,
-            args=(sdk_dir, renpy_lang, project_dir), daemon=True,
+            target=runner.run_sdk, args=(sdk_dir, renpy_lang, project_dir), daemon=True,
         ).start()
 
-    def _generate_tl_worker(self, sdk_dir, renpy_lang, project_dir):
-        self._announce_long_operation()
-        try:
-            # Файлы, отодвинутые в карантин при прошлом (прерванном) запуске, возвращаем на место.
-            self._restore_quarantine_leftovers(project_dir)
-            self._log(
-                tr("Запускаю Ren'Py SDK для генерации файлов перевода "
-                "(язык: {0})...").format(renpy_lang)
-            )
-            self._log_gap()
-            result = self._run_generate_translations_once(project_dir, sdk_dir, renpy_lang)
-            if result.ok:
-                self._log("")
-                self._log(tr("Готово. Языковая папка создана."))
-                self._extract_character_names_step(project_dir, renpy_lang)
-                return
-            if result.silent:
-                self._handle_silent_sdk_failure(project_dir, renpy_lang)
-                return
-            # --- Попытка №1 провалилась — ищем в выводе SDK конкретные
-            # места ошибок (файл + номер строки) и точечно чиним только
-            # их, не трогая остальной файл (см. rpy_autofix.py про то,
-            # почему НЕ сканируем файлы целиком). Перед правкой каждого
-            # файла его первоначальный вид кладётся в резервный архив. ---
-            locations_1 = rpy_autofix.parse_renpy_error_locations(result.output_lines)
-            if not locations_1:
-                self._log("")
-                self._log(
-                    tr("Не удалось разобрать сообщение SDK на конкретные места "
-                    "(файл/строка) — почините вручную по журналу выше.")
-                )
-                return
 
-            self._log("")
-            self._log(
-                tr("Обнаружено проблемных мест: {0}. Пробую точечно "
-                "исправить известные ошибки unrpyc и повторить "
-                "генерацию...").format(len(locations_1))
-            )
-            self._apply_targeted_fixes(project_dir, locations_1)
 
-            self._log("")
-            self._log(tr("Повторяю генерацию файлов перевода (попытка 2)..."))
-            result2 = self._run_generate_translations_once(project_dir, sdk_dir, renpy_lang)
-            if result2.ok:
-                self._log("")
-                self._log(tr("Готово. Языковая папка создана (после автоисправления)."))
-                self._extract_character_names_step(project_dir, renpy_lang)
-                return
-
-            # --- Попытка №2 тоже провалилась. Если ошибка осталась
-            # ровно на тех же местах (файл+строка), что и в попытке 1 —
-            # значит, точечная правка её не решила — такие строки удаляем
-            # (кроме строк внутри цепочек продолжения через "\": их удаление
-            # склеило бы соседние операторы). Новые места, которых не было
-            # в попытке 1, не трогаем — их могло заслонять более раннее
-            # место ошибки в том же файле. -------------------------------
-            locations_2 = rpy_autofix.parse_renpy_error_locations(result2.output_lines)
-            keys_1 = {(loc["file"], loc["line"]) for loc in locations_1}
-            keys_2 = {(loc["file"], loc["line"]) for loc in locations_2}
-            still_broken = keys_1 & keys_2
-
-            self._log("")
-            if still_broken:
-                self._log(
-                    tr("На {0} месте(ах) ошибка сохранилась на той же строке "
-                    "после попытки исправления — удаляю эти строки целиком "
-                    "(проверьте эти места в игре вручную после перевода):")
-                    .format(len(still_broken))
-                )
-                self._delete_lines(project_dir, still_broken)
-            else:
-                self._log(
-                    tr("Прежние места исправлены, но обнаружились новые "
-                    "ошибки в других местах — удалять нечего, перехожу к "
-                    "финальной попытке как есть.")
-                )
-
-            self._log("")
-            self._log(tr("Ещё одна попытка сгенерировать файлы перевода (попытка 3)..."))
-            result3 = self._run_generate_translations_once(project_dir, sdk_dir, renpy_lang)
-            self._log("")
-            if result3.ok:
-                self._log(tr("Готово. Языковая папка создана (после удаления неисправимых строк)."))
-                self._extract_character_names_step(project_dir, renpy_lang)
-                return
-
-            # --- Последняя мера: файлы, в которых ошибки остались, на время
-            # отодвигаются в карантин, SDK запускается без них, затем файлы
-            # возвращаются на место в первоначальном виде. ----------------
-            locations_3 = rpy_autofix.parse_renpy_error_locations(result3.output_lines)
-            bad_files = sorted({loc["file"] for loc in locations_3})
-            if not bad_files:
-                self._log(
-                    tr("Не удалось сгенерировать файлы перевода даже после "
-                    "автоисправлений — смотрите сообщения об ошибках выше, "
-                    "оставшиеся места придётся поправить вручную.")
-                )
-                return
-            self._log(
-tr("Исправить ошибки в файлах не удалось: {0}. Последняя мера: убираю эти файлы "
-                   "(вместе с их .rpyc) из папки игры на время создания файлов перевода, верну "
-                   "их на место в первоначальном виде, а для их строк файлы перевода создаст "
-                   "встроенный экспериментальный генератор.").format(", ".join(bad_files))
-            )
-            moved = rpy_quarantine.quarantine(project_dir, bad_files, log=self._log)
-            moved = [m for m in moved if not m.lower().endswith(".rpyc")] or moved
-            if not moved:
-                self._log(tr("Не удалось убрать файлы — оставшиеся места придётся поправить вручную."))
-                return
-            try:
-                self._log(tr("Генерация файлов перевода без этих файлов (попытка 4)..."))
-                result4 = self._run_generate_translations_once(project_dir, sdk_dir, renpy_lang)
-            finally:
-                restored = rpy_quarantine.restore_all(project_dir, log=self._log)
-                self._log(tr("Файлы возвращены на место: {0}.").format(len(restored)))
-            self._log("")
-            if result4.ok:
-                still_missing = self._translate_quarantined_experimental(project_dir, renpy_lang, moved)
-                if still_missing:
-                    self._log(
-                        tr("Готово. Языковая папка создана БЕЗ файлов: {0} — их строки не попали "
-                           "в перевод и останутся на языке оригинала. Сами файлы лежат на своих "
-                           "местах как были; если игра из-за них не запускается, удалите такой "
-                           ".rpy (рядом остаётся исходный .rpyc).").format(", ".join(still_missing))
-                    )
-                else:
-                    self._log(
-                        tr("Готово. Языковая папка создана; файлы, которые SDK не смог прочитать ({0}), "
-                           "обработаны встроенным экспериментальным генератором — его результат "
-                           "проверен меньше, чем результат SDK.").format(", ".join(moved))
-                    )
-                self._extract_character_names_step(project_dir, renpy_lang)
-            else:
-                self._log(
-                    tr("Не удалось сгенерировать файлы перевода даже после "
-                    "автоисправлений — смотрите сообщения об ошибках выше, "
-                    "оставшиеся места придётся поправить вручную.")
-                )
-        except Exception as e:
-            self._log(tr("Неожиданная ошибка при запуске Ren'Py SDK: {0}").format(e))
-            try:
-                rpy_quarantine.restore_all(project_dir, log=self._log)
-            except Exception:
-                pass
-        finally:
-            self._fix_tl_ids(renpy_lang)
-            self.log_queue.put("__GENERATE_TL_DONE__")
-
-    def _translate_quarantined_experimental(self, project_dir, renpy_lang, moved):
-        """После SDK: файлы, которые он не смог прочитать (они уже вернулись на место), по одному
-        прогоняются через экспериментальный генератор, чтобы их строки не потерялись.
-        Возвращает список файлов (пути от корня игры), для которых файл перевода не создан."""
-        game_dir = project.find_game_dir(project_dir)
-        if not game_dir:
-            return list(moved)
-        game_root = os.path.realpath(game_dir)
-        rels = {}
-        for rel in moved:
-            full = os.path.join(project_dir, *rel.split("/"))
-            rels[os.path.relpath(full, game_dir).replace(os.sep, "/")] = rel
-        self._log_gap()
-        self._log(tr("Файлы, которые SDK не смог прочитать, обрабатываю встроенным "
-                     "экспериментальным генератором: {0}.").format(", ".join(moved)))
-
-        def rel_of(path):
-            try:
-                return os.path.relpath(os.path.realpath(str(path)), game_root).replace(os.sep, "/")
-            except ValueError:
-                return str(path)
-
-        try:
-            report = renpy_tl_generator.generate_for_files(
-                game_dir, renpy_lang, list(rels), os.path.join(game_dir, "tl", renpy_lang))
-        except Exception as e:
-            self._log(tr("Экспериментальный генератор не смог обработать эти файлы: {0}").format(e))
-            return list(moved)
-        for item in report.files:
-            self._log(tr("  {0}: диалогов — {1}, строк интерфейса — {2}.").format(
-                rel_of(item.source), item.dialogues, item.strings))
-        failed = []
-        for src in report.skipped_sources:
-            key = rel_of(src)
-            failed.append(rels.get(key, key))
-            self._log(tr("  {0}: экспериментальный генератор не создал файл.").format(key))
-        for warning in report.warnings:
-            self._log("  " + warning)
-        return failed
-
-    def _restore_quarantine_leftovers(self, project_dir):
-        """Возвращает на место файлы, оставшиеся в карантине (программу закрыли посреди работы)."""
-        try:
-            if rpy_quarantine.has_leftover(project_dir):
-                restored = rpy_quarantine.restore_all(project_dir, log=self._log)
-                self._log(tr("Файлы, оставшиеся в карантине с прошлого запуска, возвращены на место: {0}.")
-                          .format(len(restored)))
-        except Exception as e:
-            self._log(tr("Не удалось вернуть файлы из карантина: {0}").format(e))
 
     def _fix_tl_ids(self, lang):
         """Приводит идентификаторы в game/tl/<язык> к версии Ren'Py игры (tl_ids.py)."""
@@ -3335,130 +3450,9 @@ tr("Исправить ошибки в файлах не удалось: {0}. П
         повторные попытки. Сообщение об ошибке (если есть) всегда попадает в журнал здесь же."""
         return self._run_sdk_raw(project_dir, sdk_dir, renpy_lang)
 
-    def _backup_ok(self, project_dir, path):
-        """Первоначальный вид файла — в резервный архив в корне игры (до первой правки).
-        False — копию сделать не удалось (тогда файл править нельзя)."""
-        return game_patcher.backup_files(project_dir, [path], log=self._log) is not None
 
-    def _apply_targeted_fixes(self, project_dir, locations):
-        """Пытается починить места из locations (dict 'file'/'line'/'message'). Для каждого
-        файла: сначала правило уровня файла (CRLF после «\\»; после него остальные места файла
-        не разбираются — их проверит повторный запуск SDK), иначе построчные правила.
-        Файл пишется один раз, а перед первой правкой его первоначальный вид попадает в
-        резервный архив."""
-        by_file = {}
-        for loc in locations:
-            by_file.setdefault(loc["file"], []).append(loc)
-        for file_rel, locs in by_file.items():
-            path = os.path.join(project_dir, *file_rel.split("/"))
-            try:
-                with open(path, "r", encoding="utf-8", newline="") as f:
-                    lines = f.readlines()
-            except Exception as e:
-                self._log(tr("  {0}: ОШИБКА чтения ({1})").format(file_rel, e))
-                continue
 
-            new_lines, desc = rpy_autofix.apply_file_level_fix(lines, [l["line"] for l in locs])
-            if desc is not None:
-                if not self._backup_ok(project_dir, path):
-                    self._log(tr("  {0}: не удалось сделать резервную копию — файл не изменён.").format(file_rel))
-                    continue
-                try:
-                    with open(path, "w", encoding="utf-8", newline="") as f:
-                        f.writelines(new_lines)
-                except Exception as e:
-                    self._log(tr("  {0}: ОШИБКА записи ({1})").format(file_rel, e))
-                    continue
-                self._log(tr("  {0}: {1}").format(file_rel, desc))
-                continue
 
-            cur = lines
-            changed = False
-            for loc in locs:
-                fixed, desc = rpy_autofix.apply_fix_at_line(cur, loc["line"])
-                if desc is None:
-                    self._log(
-                        tr("  {0}, строка {1}: не подошло ни одно известное "
-                        "правило автоисправления ({2})")
-                        .format(file_rel, loc["line"], loc["message"])
-                    )
-                    continue
-                cur = fixed
-                changed = True
-                self._log(tr("  {0}, строка {1}: {2}").format(file_rel, loc["line"], desc))
-            if not changed:
-                continue
-            if not self._backup_ok(project_dir, path):
-                self._log(tr("  {0}: не удалось сделать резервную копию — файл не изменён.").format(file_rel))
-                continue
-            try:
-                with open(path, "w", encoding="utf-8", newline="") as f:
-                    f.writelines(cur)
-            except Exception as e:
-                self._log(tr("  {0}: ОШИБКА записи ({1})").format(file_rel, e))
-
-    def _delete_lines(self, project_dir, keys):
-        """Удаляет строки, перечисленные в keys (множество пар (file_rel, line_no)), из
-        соответствующих файлов — после резервной копии файла. Строки внутри цепочки
-        продолжения через «\\» не удаляются: это склеило бы соседние операторы и испортило
-        код (такие файлы обрабатывает последняя мера — карантин). Строки внутри одного
-        файла удаляются от конца к началу, чтобы номера остальных не съезжали."""
-        by_file = {}
-        for file_rel, line_no in keys:
-            by_file.setdefault(file_rel, []).append(line_no)
-
-        for file_rel, line_nos in by_file.items():
-            path = os.path.join(project_dir, *file_rel.split("/"))
-            try:
-                with open(path, "r", encoding="utf-8", newline="") as f:
-                    lines = f.readlines()
-            except Exception as e:
-                self._log(tr("  {0}: ОШИБКА чтения ({1})").format(file_rel, e))
-                continue
-            chain = [n for n in sorted(set(line_nos)) if rpy_autofix.in_continuation_chain(lines, n)]
-            if chain:
-                self._log(
-                    tr("  {0}: строки внутри цепочки продолжения через «\\» не удаляю "
-                       "(удаление склеило бы соседний код): {1}").format(
-                           file_rel, self._format_line_ranges(chain))
-                )
-            todo = [n for n in sorted(set(line_nos)) if n not in chain]
-            if not todo:
-                continue
-            if not self._backup_ok(project_dir, path):
-                self._log(tr("  {0}: не удалось сделать резервную копию — файл не изменён.").format(file_rel))
-                continue
-            removed = []
-            for line_no in sorted(todo, reverse=True):
-                lines, text = rpy_autofix.delete_line(lines, line_no)
-                if text is not None:
-                    removed.append((line_no, text))
-            try:
-                with open(path, "w", encoding="utf-8", newline="") as f:
-                    f.writelines(lines)
-            except Exception as e:
-                self._log(tr("  {0}: ОШИБКА записи ({1})").format(file_rel, e))
-                continue
-            for line_no, text in sorted(removed):
-                self._log(
-                    tr("  {0}, строка {1}: строка удалена целиком — было: {2!r}")
-                    .format(file_rel, line_no, text)
-                )
-
-    @staticmethod
-    def _format_line_ranges(numbers):
-        """[144, 145, 146, 189] -> '144–146, 189' (для краткости журнала)."""
-        parts = []
-        start = prev = None
-        for n in numbers + [None]:
-            if start is None:
-                start = prev = n
-            elif n is not None and n == prev + 1:
-                prev = n
-            else:
-                parts.append(str(start) if start == prev else "{0}–{1}".format(start, prev))
-                start = prev = n
-        return ", ".join(parts)
 
     # ------------------------------------------------------------------
     # Запуск локального сервера LibreTranslate
@@ -3493,7 +3487,8 @@ tr("Исправить ошибки в файлах не удалось: {0}. П
                     ",".join(languages),
                     tr(" Перевод между двумя неанглийскими языками идёт через английский.")
                     if "en" in languages and len(languages) == 3 else ""))
-            libretranslate_launcher.launch(languages=languages, log=self._log)
+            proc = libretranslate_launcher.launch(languages=languages, log=self._log)
+            self._server_info["libretranslate"] = {"proc": proc, "mode": None}
             self._log(
                 tr("LibreTranslate запущен в отдельном окне консоли. Дождитесь "
                 "в нём строки о готовности сервера (обычно "
@@ -3771,6 +3766,7 @@ tr("Исправить ошибки в файлах не удалось: {0}. П
                 self.fonts_bundle_dir, self.game_dir, lang, log=self._log,
                 user_font=user_font,
             )
+            game_patcher.write_default_language(self.game_dir, lang, self._log)
             self._fix_tl_ids(lang)
             self._log("")
             if result.get("fonts") == "done" and "error" not in result.values():
@@ -3792,595 +3788,6 @@ tr("Исправить ошибки в файлах не удалось: {0}. П
     # ------------------------------------------------------------------
     # Фоновый поток перевода
     # ------------------------------------------------------------------
-    def _worker(self, *args, **kwargs):
-        """Обёртка над _worker_impl: что бы ни случилось внутри (в том числе
-        неожиданное исключение), ошибка попадёт в журнал со всеми подробностями,
-        уже переведённое сохранится в кэш, а кнопки окна разблокируются."""
-        self._cache_ctx = None
-        try:
-            self._fix_tl_ids(os.path.basename(os.path.normpath(args[0])))
-            self._worker_impl(*args, **kwargs)
-        except Exception:
-            self._log("")
-            self._log(
-                tr("НЕОЖИДАННАЯ ОШИБКА в работе переводчика — перевод остановлен. "
-                "Подробности (пришлите их, если ошибка повторяется):\n{0}")
-                .format(traceback.format_exc())
-            )
-            ctx = self._cache_ctx
-            if ctx:
-                project.save_cache(*ctx[:3])
-                if len(ctx) > 3 and ctx[3]:
-                    project.save_cache(ctx[0], ctx[3][0], ctx[3][1])
-                self._log(tr("Уже переведённые строки сохранены в кэш."))
-        finally:
-            self.log_queue.put("__DONE__")
-
-    def _worker_impl(self, lang_dir, files, src_code, dest_code, overwrite, use_cache,
-                     engine, api_key, libre_url, libre_key, batch_items=None,
-                     batch_delay=None, gemma4_cfg=None, gender_cfg=None):
-        cache_names = {
-            "google": project.CACHE_FILENAME,
-            "deepl": project.CACHE_FILENAME_DEEPL,
-            "libretranslate": project.CACHE_FILENAME_LIBRE,
-        }
-        if gemma4_cfg:
-            # Один общий кэш на движок — без привязки к выбранному промпту.
-            cache_names["gemma4"] = gemma4_cfg.get("cache_file") or project.CACHE_FILENAME_GEMMA4
-        engine_titles = {
-            "google": "Google Translate",
-            "deepl": "DeepL",
-            "libretranslate": "LibreTranslate",
-            "gemma4": (gemma4_cfg or {}).get("title", "Gemma 4"),
-        }
-        cache_name = cache_names[engine]
-        if use_cache and cache_name == project.CACHE_FILENAME_GEMMA4:
-            cache = project.load_gemma4_cache(lang_dir, self._log)    # + разовое слияние старых кэшей
-        else:
-            cache = project.load_cache(lang_dir, cache_name) if use_cache else {}
-        # Бесплатный Google: строки, которые он стабильно возвращает с испорченным
-        # тегом/подстановкой, помечаются «непереводимыми для этого переводчика» и
-        # запоминаются в отдельном файле (для остальных переводчиков не действует).
-        free_google = engine == "google" and not api_key
-        unfit_name = project.CACHE_FILENAME_GOOGLE_UNFIT
-        unfit = project.load_cache(lang_dir, unfit_name) if (free_google and use_cache) else {}
-        if not isinstance(unfit, dict):
-            unfit = {}
-
-        def save_caches():
-            project.save_cache(lang_dir, cache, cache_name)
-            if free_google:
-                project.save_cache(lang_dir, unfit, unfit_name)
-
-        # Нужен обёртке _worker: если поток упадёт с неожиданной ошибкой,
-        # уже переведённое всё равно сохранится в кэш.
-        self._cache_ctx = (lang_dir, cache, cache_name, (unfit, unfit_name) if free_google else None) if use_cache else None
-
-        # Периодически сохраняем кэш во время работы, чтобы при остановке
-        # посреди большого файла переведённые строки не терялись.
-        progress_counter = {"n": 0}
-        phase1_done = {"n": 0}
-        phase1_total = {"n": 0}
-
-        # Прогресс ТЕКУЩЕГО файла (для журнала режима «файл за файлом», Gemma 4):
-        # сколько строк этого файла переведено, сколько всего и когда/при каком
-        # числе токенов выводилась прошлая строка журнала (для скорости).
-        file_progress = {"done": 0, "total": 0, "t": 0.0, "tokens": 0}
-
-        def on_progress():
-            progress_counter["n"] += 1
-            if use_cache and progress_counter["n"] % 15 == 0:
-                save_caches()
-            phase1_done["n"] += 1
-            n, total = phase1_done["n"], phase1_total["n"]
-            # Общий прогресс — только в полосе прогресса.
-            self.log_queue.put(("__PHASE1_PROGRESS__", n, total))
-            # В журнал не пишем каждую строку — только периодически, чтобы было
-            # видно, что программа не зависла, но лог не разрастался.
-            if incremental:
-                fp = file_progress
-                fp["done"] += 1
-                fn, ftotal = fp["done"], fp["total"]
-                if ftotal and (fn == ftotal or fn % 50 == 0):
-                    now = time.monotonic()
-                    tokens = getattr(translator, "tokens_total", None)
-                    speed = None
-                    if tokens is not None and now > fp["t"]:
-                        speed = (tokens - fp["tokens"]) / (now - fp["t"])
-                        fp["t"], fp["tokens"] = now, tokens
-                    if speed:
-                        self._log(tr("Переведено {0} из {1} уникальных строк... [~{2:.1f} tok/s]")
-                                  .format(fn, ftotal, speed))
-                    else:
-                        self._log(tr("Переведено {0} из {1} уникальных строк...").format(fn, ftotal))
-            elif total and (n == total or n % 50 == 0):
-                self._log(tr("Переведено {0} из {1} уникальных строк...").format(n, total))
-
-        if engine == "deepl":
-            translator = deepl_translate.DeepLTranslator(
-                api_key=api_key, src=src_code, dest=dest_code, cache=cache,
-                log=self._log, on_progress=on_progress,
-                delay=batch_delay, batch_items=batch_items,
-            )
-        elif engine == "libretranslate":
-            translator = libretranslate_translate.LibreTranslator(
-                base_url=libre_url, src=_libre_codes(src_code, dest_code)[0],
-                dest=_libre_codes(src_code, dest_code)[1],
-                api_key=(libre_key or None), cache=cache,
-                log=self._log, on_progress=on_progress,
-                delay=batch_delay, batch_items=batch_items,
-            )
-        elif engine == "gemma4":
-            translator = gemma4_translate.Gemma4Translator(
-                base_url=gemma4_cfg["url"], system_prompt=gemma4_cfg["prompt"],
-                np=gemma4_cfg["np"], max_tokens=gemma4_cfg["n_predict"],
-                cache=cache, log=self._log, on_progress=on_progress,
-            )
-        elif api_key:
-            # engine == "google" и введён ключ -> официальный Cloud Translation
-            # API (кэш общий с бесплатным Google: перевод тот же по смыслу, и
-            # так ключом можно «добить» строки, на которых бесплатный
-            # эндпоинт упёрся в лимит).
-            engine_titles["google"] = tr("Google Cloud Translation (по ключу API)")
-            self._log(tr("Google: используется официальный API по введённому ключу."))
-            translator = google_api_translate.GoogleApiTranslator(
-                api_key=api_key, src=src_code, dest=dest_code, cache=cache,
-                log=self._log, on_progress=on_progress,
-                delay=batch_delay, batch_items=batch_items,
-                speaker_join=self.settings.get("google_speaker_join"),
-            )
-        else:
-            translator = gtranslate.CachedTranslator(
-                src=src_code, dest=dest_code, cache=cache,
-                log=self._log, on_progress=on_progress,
-                delay=batch_delay, batch_items=batch_items, unfit=unfit,
-                speaker_join=self.settings.get("google_speaker_join"),
-            )
-        self.translator = translator
-
-        total_stats = {"translated": 0, "skipped": 0, "failed": 0, "nothing_to_translate": 0}
-
-        # Строки, правленные вручную в «Редакторе переводов», не
-        # перезаписываются никогда (даже при галочке «Перезаписывать...»);
-        # то же для строк, отмеченных «Перевод не требуется».
-        manual = editor_store.load_protected(lang_dir)
-
-        def protected_for(path):
-            return manual.get(editor_store.rel_of(lang_dir, path))
-
-        # --- Режим «Учитывать пол говорящего»: в запрос добавляется имя говорящего из
-        # define ... = Character(...). Gemma 4 / Translate Gemma («жёсткое») получают
-        # «Имя: текст» построчно; Google, DeepL и LibreTranslate — реплики одного
-        # говорящего вместе (см. speaker_mixin.py). ----------------------
-        key_fn = resolve_fn = None
-        speaker_cfg = gemma4_cfg if (gemma4_cfg and gemma4_cfg.get("gender")) else gender_cfg
-        if speaker_cfg:
-            names = {}
-            if self.game_dir:
-                try:
-                    names = character_names.scan_character_names(self.game_dir)
-                except Exception as e:
-                    self._log(tr("  ОШИБКА при сканировании персонажей: {0}").format(e))
-            self._log(tr("Найдено определений персонажей: {0}.").format(len(names)))
-            key_fn = translator.key_for
-            # Уже переведённые имена персонажей (_character_names.txt) —
-            # чтобы срезать их из ответа, даже если в самой реплике есть двоеточие.
-            try:
-                names_file = os.path.join(lang_dir, character_names.NAMES_FILENAME)
-                for e in character_names.parse_names_file(names_file):
-                    if e["new"] and e["new"] != e["old"]:
-                        translator.add_known_prefix(e["old"], e["new"])
-            except Exception as e:
-                self._log(tr("  Не удалось прочитать файл имён: {0}").format(e))
-            _player_gender = speaker_cfg.get("player_gender", "male")
-            if gender_cfg:
-                # Онлайн-переводчики: игрок — нейтральная метка-имя (потом срезается).
-                _neutral = {"male": "John", "female": "Anna"}
-
-                def resolve_fn(who, _names=names, _g=_player_gender):
-                    label = character_names.speaker_label_for_gender(who, _names, _g)
-                    if label and label.startswith(character_names.PLAYER_PLACEHOLDER + " ("):
-                        return _neutral[_g]
-                    return label
-            else:
-                resolve_fn = lambda who: character_names.speaker_label_for_gender(
-                    who, names, _player_gender)
-
-        # --- Фаза 1: читаем все файлы и собираем уникальные строки,
-        # которые нужно перевести, чтобы перевести их пачками (несколько
-        # строк за один запрос) — это в разы быстрее, чем по одной. -----
-        self._log_gap()
-        self._log(tr("Читаю файлы и ищу непереведённые строки..."))
-        files_lines = {}
-        all_needed = set()
-        for path in files:
-            try:
-                lines = project.read_lines(path)
-            except Exception as e:
-                self._log(tr("  ОШИБКА чтения файла {0}: {1}").format(path, e))
-                continue
-            files_lines[path] = lines
-            all_needed |= core.collect_needed_texts(
-                lines, overwrite=overwrite, key_fn=key_fn, resolve_fn=resolve_fn,
-                protected=protected_for(path))
-
-        if speaker_cfg and resolve_fn is not None:
-            # Какие метки говорящих реально уходят переводчику — чтобы было видно,
-            # распознан ли игрок (метка John/Anna) и что получают остальные.
-            who_count = {}
-            for _lines in files_lines.values():
-                for _entry in core.find_translatable(_lines):
-                    if _entry['type'] == 'dialogue' and _entry['who']:
-                        who_count[_entry['who']] = who_count.get(_entry['who'], 0) + 1
-            if who_count:
-                self._log(tr("Метки говорящих, которые уходят переводчику (код → метка, строк):"))
-                for _who, _n in sorted(who_count.items(), key=lambda kv: -kv[1])[:10]:
-                    self._log("  {0} → {1} ({2})".format(_who, resolve_fn(_who) or "—", _n))
-
-        already_cached = sum(1 for t in all_needed if t in cache)
-        already_unfit = sum(1 for t in all_needed if t in unfit and t not in cache)
-        self._log(
-            tr("Найдено уникальных строк для перевода: {0} (из них уже в кэше: {1}).")
-            .format(len(all_needed), already_cached)
-        )
-        if already_unfit:
-            self._log(
-                tr("Из них помечены непереводимыми для бесплатного Google (по прошлым запускам): {0} — "
-                "они пропускаются.").format(already_unfit)
-            )
-        # Gemma 4 переводит долго (десятки тысяч строк — часы), поэтому для
-        # неё перевод идёт ФАЙЛ ЗА ФАЙЛОМ и результат записывается в .rpy
-        # сразу после каждого файла, а не после перевода всей игры (иначе
-        # при остановке/сбое на середине не остаётся ничего в самих файлах,
-        # хотя переводы лежат в кэше). Пакетные движки (Google/DeepL/Libre)
-        # быстрые и выигрывают от общих больших пачек, у них схема прежняя.
-        incremental = engine == "gemma4"
-        aborted = False     # нет соединения с переводчиком: дальше не пытаемся
-
-        def fatal():
-            return getattr(translator, "_fatal_error", None)
-
-        if all_needed:
-            self._log_gap()
-            if incremental:
-                self._log(
-                    tr("Перевожу построчно, потоков: {0}. Переводы записываются в "
-                    "файлы .rpy сразу после обработки каждого файла...")
-                    .format(gemma4_cfg["np"])
-                )
-            else:
-                self._log(tr("Перевожу пачками (несколько строк за один запрос)..."))
-            # Считаем только то, что реально уйдёт переводчику: строки,
-            # уже лежащие в кэше, on_progress не вызывают — если включить
-            # их в общее число, полоса прогресса не дойдёт до конца, а
-            # прогноз времени будет завышен.
-            pending = len(all_needed) - already_cached - already_unfit
-            phase1_total["n"] = pending
-            if pending > 0:
-                self.log_queue.put(("__PHASE1_PROGRESS__", 0, pending))
-            if not incremental:
-                translator.warm_batch(all_needed)
-                if use_cache:
-                    save_caches()
-                aborted = bool(fatal()) and not self.stop_requested
-                self._log(
-                    tr("Пакетный перевод завершён: запросов к {0} — {1} "
-                    "(из них пакетных — {2}, ими переведено {3} строк), "
-                    "прямо из кэша — {4}.").format(
-                        engine_titles[engine],
-                        translator.stats["requests"], translator.stats["batch_requests"],
-                        translator.stats["batched_lines"], translator.stats["cache_hits"],
-                    )
-                )
-
-        # --- Фаза 2: расставляем переводы по местам в каждом файле.
-        # Благодаря фазе 1 это почти не делает новых сетевых запросов. ---
-        total_files = len(files)
-        for idx, path in enumerate(files, start=1):
-            if self.stop_requested:
-                break
-            rel = os.path.relpath(path, lang_dir)
-            if path not in files_lines:
-                if not incremental:
-                    self.log_queue.put(("__PHASE2_PROGRESS__", idx, total_files, rel))
-                continue
-            self._log(tr("Обрабатываю: {0} [{1}/{2}]").format(rel, idx, total_files))
-            try:
-                lines = files_lines[path]
-                file_stats = {"translated": 0, "skipped": 0, "failed": 0, "nothing_to_translate": 0}
-                if incremental:
-                    # Переводим строки ЭТОГО файла (параллельно, в -np потоков)
-                    # и тут же расставляем их по местам. Если нажали
-                    # «Остановить», всё, что успело перевестись, всё равно
-                    # записывается в файл (из кэша), а не пропадает.
-                    file_needed = core.collect_needed_texts(
-                        lines, overwrite=overwrite, key_fn=key_fn, resolve_fn=resolve_fn,
-                        protected=protected_for(path))
-                    file_progress.update(
-                        done=0, total=len([t for t in file_needed if t not in cache]),
-                        t=time.monotonic(), tokens=getattr(translator, "tokens_total", 0) or 0)
-                    translator.warm_batch(file_needed)
-                    if fatal() and not self.stop_requested:
-                        aborted = True
-                silent = aborted or (incremental and self.stop_requested)
-                new_lines = core.process_lines(
-                    lines, translator, overwrite=overwrite, stats=file_stats,
-                    log=(lambda m: None) if silent else self._log,
-                    file_name=rel, key_fn=key_fn, resolve_fn=resolve_fn,
-                    protected=protected_for(path),
-                )
-                if file_stats["translated"] > 0:
-                    project.write_lines(path, new_lines)
-                if silent:
-                    # После «Остановить» или обрыва связи оставшиеся строки не переведены
-                    # не из-за сбоя самой строки — в «не удалось» не считаем и в журнал не пишем.
-                    file_stats["failed"] = 0
-                total_stats["translated"] += file_stats["translated"]
-                total_stats["skipped"] += file_stats["skipped"]
-                total_stats["failed"] += file_stats["failed"]
-                total_stats["nothing_to_translate"] += file_stats["nothing_to_translate"]
-                self._log(
-                    tr("  переведено: {0}, пропущено (уже переведено): {1}{2}").format(
-                        file_stats["translated"], file_stats["skipped"],
-                        tr(", НЕ УДАЛОСЬ: {0}").format(file_stats["failed"])
-                        if file_stats["failed"] else "",
-                    )
-                )
-            except Exception as e:
-                self._log(tr("  ОШИБКА при обработке файла {0}: {1}").format(rel, e))
-
-            if use_cache:
-                save_caches()
-
-            if aborted and incremental:
-                break
-
-            if not incremental:
-                self.log_queue.put(("__PHASE2_PROGRESS__", idx, total_files, rel))
-            else:
-                self._log(tr("  файл {0} из {1} готов").format(idx, total_files))
-
-        self._log("")
-        if aborted:
-            self._log(
-                tr("Перевод прерван из-за ошибки соединения с переводчиком (см. сообщение выше). "
-                "Всё уже переведённое сохранено; после устранения проблемы запустите перевод ещё раз.")
-            )
-            return
-        if self.stop_requested:
-            self._log(tr("Остановлено пользователем."))
-        self._log(
-            tr("Готово. Всего переведено строк: {0}, пропущено: {1}, "
-            "не удалось перевести: {2}, без переводимого текста (только "
-            "теги — пропущены): {3}, запросов к переводчику ({4}): {5} "
-            "(из них пакетных: {6}, переведено ими строк: {7}), взято из кэша прошлых "
-            "запусков: {8}, срабатываний ограничения скорости: {9}, ошибок "
-            "перевода: {10}.").format(
-                total_stats["translated"], total_stats["skipped"],
-                total_stats["failed"], total_stats["nothing_to_translate"],
-                engine_titles[engine],
-                translator.stats["requests"], translator.stats["batch_requests"],
-                translator.stats["batched_lines"], already_cached,
-                translator.stats["rate_limit_hits"], translator.stats["errors"],
-            )
-        )
-        if total_stats["failed"] > 0 and not self.stop_requested:
-            self._log(
-                tr("{0} строк(и) остались непереведёнными (см. пометки "
-                "«Не удалось перевести» выше) — обычно это значит, что "
-                "переводчик вернул ответ с повреждённым тегом/подстановкой "
-                "внутри, и программа сознательно не стала его использовать, "
-                "чтобы не сломать игру. Такие строки не запоминаются как "
-                "«готовые» и будут снова предложены к переводу при "
-                "следующем запуске — просто запустите перевод ещё раз "
-                "(при необходимости — с другим движком).")
-                .format(total_stats["failed"])
-            )
-        if translator.stats["rate_limit_hits"] > 0:
-            self._log(
-                tr("Сервис перевода несколько раз ограничивал скорость — это "
-                "нормально при большом количестве строк для бесплатного "
-                "сервиса. Программа сама притормаживала запросы. Уже "
-                "переведённые строки сохранены в кэш — если что-то "
-                "осталось непереведённым, просто запустите перевод ещё "
-                "раз (лучше через какое-то время), и он продолжит с того "
-                "места, на котором лимит был исчерпан.")
-            )
-        self._log(
-            tr("Не забудьте протестировать игру и вручную поправить неудачные "
-            "автопереводы — машинный перевод не идеален, особенно для имён, "
-            "шуток и игровых терминов.")
-        )
-
-    # ------------------------------------------------------------------
-    # Фоновый поток перевода — Translate Gemma (контекстный, по файлам
-    # параллельно, без общего кэша — см. обсуждение в handoff-документе)
-    # ------------------------------------------------------------------
-    def _worker_gemma(self, *args, **kwargs):
-        """Обёртка над _worker_gemma_impl — то же, что _worker: ошибка
-        попадает в журнал, кнопки разблокируются при любом исходе."""
-        try:
-            self._fix_tl_ids(os.path.basename(os.path.normpath(args[0])))
-            self._worker_gemma_impl(*args, **kwargs)
-        except Exception:
-            if self._gemma_stop_event is not None:
-                self._gemma_stop_event.set()
-            self._log("")
-            self._log(
-                tr("НЕОЖИДАННАЯ ОШИБКА в работе переводчика — перевод остановлен. "
-                "Подробности (пришлите их, если ошибка повторяется):\n{0}")
-                .format(traceback.format_exc())
-            )
-        finally:
-            self.log_queue.put("__DONE__")
-
-    def _worker_gemma_impl(self, lang_dir, files, overwrite, gemma_url, gemma_np, n_predict,
-                           context_prompt=None, no_context_prompt=None):
-        self._gemma_stop_event = threading.Event()
-        # Ставится при первой же ошибке соединения: все потоки останавливаются,
-        # в журнале остаётся одно сообщение (а не «Не удалось перевести» по каждой строке).
-        fatal_event = threading.Event()
-        speaker_format = self.settings.get("gemma_speaker_format", "label")
-
-        # --- Словарь "код персонажа -> настоящее имя" собирается ОДИН
-        # раз перед началом перевода — дальше только читается, поэтому
-        # безопасно использовать из нескольких потоков одновременно. ----
-        names = {}
-        if self.game_dir:
-            self._log(
-                tr("Сканирую game/ на определения персонажей "
-                "(define ... = Character(...))...")
-            )
-            try:
-                names = character_names.scan_character_names(self.game_dir)
-            except Exception as e:
-                self._log(tr("  ОШИБКА при сканировании персонажей: {0}").format(e))
-            self._log(tr("Найдено определений персонажей: {0}.").format(len(names)))
-        else:
-            self._log(
-                tr("Папка game не определена — имена персонажей резолвиться "
-                "не будут (в RULES попадёт код персонажа как есть).")
-            )
-
-        def resolve_speaker(who):
-            return character_names.resolve_speaker_name(who, names)
-
-        stats_lock = threading.Lock()
-        total_stats = {"translated": 0, "skipped": 0, "failed": 0, "nothing_to_translate": 0}
-        files_done = {"n": 0}
-        total_files = len(files)
-
-        # --- Общее число строк к переводу: нужно для полосы прогресса и
-        # прогноза времени («Времени до завершения»). Считаем заранее по
-        # тем же правилам, по которым потом идёт сам перевод
-        # (core.count_pending), поэтому число совпадает с реальным
-        # количеством обращений к модели. -------------------------------
-        manual = editor_store.load_protected(lang_dir)
-
-        def protected_for(path):
-            return manual.get(editor_store.rel_of(lang_dir, path))
-
-        total_lines = 0
-        for path in files:
-            try:
-                total_lines += core.count_pending(
-                    project.read_lines(path), overwrite=overwrite, protected=protected_for(path))
-            except Exception:
-                pass  # ошибку чтения этого файла честно покажет сам перевод ниже
-        self._log(tr("Строк к переводу: {0}.").format(total_lines))
-
-        lines_lock = threading.Lock()
-        lines_done = {"n": 0}
-        if total_lines > 0:
-            self.log_queue.put(("__PHASE1_PROGRESS__", 0, total_lines))
-
-        def on_line_done():
-            # put() внутри блокировки — чтобы счётчик, приходящий в окно из
-            # разных потоков, никогда не шёл назад (5, 4, 6...).
-            with lines_lock:
-                lines_done["n"] += 1
-                self.log_queue.put(("__PHASE1_PROGRESS__", lines_done["n"], total_lines))
-
-        def translate_one_file(path):
-            rel = os.path.relpath(path, lang_dir)
-            if self._gemma_stop_event.is_set() or fatal_event.is_set():
-                return
-            self._log(tr("Начинаю: {0}").format(rel))
-
-            # Свой экземпляр движка на каждый файл/поток — translate_line()
-            # не потокобезопасен по .stats, а общий стоп-флаг всё равно
-            # передаётся всем экземплярам, так что "Остановить" действует
-            # сразу на все потоки.
-            translator = translate_gemma.GemmaTranslator(
-                base_url=gemma_url, max_tokens=n_predict, log=self._log,
-                stop_event=self._gemma_stop_event,
-                context_prompt=context_prompt, no_context_prompt=no_context_prompt,
-                fatal_event=fatal_event, speaker_format=speaker_format,
-            )
-
-            def translate_and_count(prev_source, prev_translation, protected, rules_name,
-                                    previous_name=None):
-                try:
-                    return translator.translate_line(
-                        prev_source, prev_translation, protected, rules_name, previous_name
-                    )
-                finally:
-                    # Считаем и неудачные строки — для прогноза важно,
-                    # сколько строк уже ОБРАБОТАНО, а не только успешно.
-                    on_line_done()
-
-            try:
-                lines = project.read_lines(path)
-            except Exception as e:
-                self._log(tr("  ОШИБКА чтения файла {0}: {1}").format(rel, e))
-                return
-
-            file_stats = {"translated": 0, "skipped": 0, "failed": 0, "nothing_to_translate": 0}
-            try:
-                new_lines = core.process_lines_contextual(
-                    lines, translate_and_count, resolve_speaker,
-                    overwrite=overwrite, stats=file_stats,
-                    log=(lambda m: None if (self._gemma_stop_event.is_set() or fatal_event.is_set())
-                         else self._log(m)),
-                    file_name=rel, protected=protected_for(path),
-                )
-                if file_stats["translated"] > 0:
-                    project.write_lines(path, new_lines)
-                if self._gemma_stop_event.is_set() or fatal_event.is_set():
-                    file_stats["failed"] = 0   # остановка или обрыв связи — не сбой перевода
-            except Exception as e:
-                self._log(tr("  ОШИБКА при обработке файла {0}: {1}").format(rel, e))
-
-            with stats_lock:
-                for k in total_stats:
-                    total_stats[k] += file_stats.get(k, 0)
-                files_done["n"] += 1
-                n = files_done["n"]
-            self._log(
-                tr("Готово [{0}/{1}]: {2} — переведено: {3}, пропущено: {4}{5}").format(
-                    n, total_files, rel, file_stats["translated"], file_stats["skipped"],
-                    tr(", НЕ УДАЛОСЬ: {0}").format(file_stats["failed"])
-                    if file_stats["failed"] else "",
-                )
-            )
-
-        self._log(
-            tr("Запускаю перевод {0} файлов, потоков: {1}...").format(total_files, gemma_np)
-        )
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, gemma_np)) as executor:
-            list(executor.map(translate_one_file, files))
-
-        self._log("")
-        if fatal_event.is_set():
-            self._log(
-                tr("Перевод прерван из-за ошибки соединения с переводчиком (см. сообщение выше). "
-                "Всё уже переведённое сохранено; после устранения проблемы запустите перевод ещё раз.")
-            )
-            return
-        if self.stop_requested:
-            self._log(tr("Остановлено пользователем."))
-        self._log(
-            tr("Готово. Всего переведено строк: {0}, пропущено: {1}, не "
-            "удалось перевести: {2}, без переводимого текста (только "
-            "теги — пропущены): {3}.").format(
-                total_stats["translated"], total_stats["skipped"],
-                total_stats["failed"], total_stats["nothing_to_translate"],
-            )
-        )
-        if total_stats["failed"] > 0:
-            self._log(
-                tr("{0} строк(и) остались непереведёнными — Translate Gemma "
-                "не ответила или повредила защищённый маркер (тег/"
-                "подстановку). Такие строки не запоминаются как «готовые» "
-                "и будут снова найдены при следующем запуске.").format(
-                    total_stats["failed"]
-                )
-            )
-        self._log(
-            tr("Не забудьте протестировать игру и вручную поправить неудачные "
-            "автопереводы — машинный перевод не идеален, особенно для имён, "
-            "шуток и игровых терминов.")
-        )
 
 
 def main():

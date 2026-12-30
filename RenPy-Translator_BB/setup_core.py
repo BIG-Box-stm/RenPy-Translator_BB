@@ -38,7 +38,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 
-USER_AGENT = "UniversalRenPyTranslator/1.0"
+USER_AGENT = "RenPy-Translator_BB/1.5"
 LLAMA_REPO = "ggml-org/llama.cpp"
 GITHUB_API = "https://api.github.com/repos/" + LLAMA_REPO
 GITHUB_DL = "https://github.com/" + LLAMA_REPO + "/releases/download"

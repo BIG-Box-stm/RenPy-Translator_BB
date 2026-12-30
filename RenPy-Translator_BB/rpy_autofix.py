@@ -46,8 +46,10 @@ Ren'Py SDK. Когда он падает при команде "translate", он
        'textbutton _("Next Page") action #[SetVariable(...), ...]'
     -> 'textbutton _("Next Page") action [SetVariable(...), ...]'
 
-Список правил легко расширить новыми подтверждёнными на практике
-случаями — см. apply_fix_at_line().
+Помимо точечного ремонта ошибок unrpyc, модуль содержит отдельную
+осторожную проверку порядка Ren'Py-тегов в созданных файлах перевода.
+Она не переставляет теги через текст и меняет только однозначные группы
+соседних закрывающих тегов.
 """
 
 from i18n import tr
@@ -56,6 +58,8 @@ import re
 
 _RE_UNESCAPED_QUOTE = re.compile(r'(?<!\\)"')
 _RE_ERROR_LOCATION = re.compile(r'^File "(?P<file>.+)", line (?P<line>\d+): (?P<msg>.+)$')
+_RE_TEXT_TAG = re.compile(r'\{(?P<body>[^{}]*)\}')
+_RE_TAG_NAME = re.compile(r'^[A-Za-z_][A-Za-z0-9_-]*$')
 
 _KEYWORDS_NEED_VALUE = (
     "action", "selected", "sensitive", "hovered", "unhovered",
@@ -151,6 +155,128 @@ def apply_fix_at_line(lines, line_no):
         )
 
     return lines, None
+
+
+def fix_tag_closing_order(text):
+    """Reorder an adjacent run of closing Ren'Py tags when its intended
+    open tags are unambiguous. Returns (fixed_text, changed). Missing,
+    extra, and non-adjacent mismatches are left untouched.
+    """
+    matches = list(_RE_TEXT_TAG.finditer(text))
+    if not matches:
+        return text, False
+
+    parsed = []
+    open_names = set()
+    close_names = set()
+    for match in matches:
+        body = match.group("body")
+        if body.startswith("/"):
+            name = body[1:]
+            if _RE_TAG_NAME.fullmatch(name):
+                parsed.append((match, "close", name))
+                close_names.add(name)
+            else:
+                parsed.append((match, "other", None))
+        elif not body.startswith("#"):
+            name = body.split("=", 1)[0]
+            if _RE_TAG_NAME.fullmatch(name):
+                parsed.append((match, "open", name))
+                open_names.add(name)
+            else:
+                parsed.append((match, "other", None))
+        else:
+            parsed.append((match, "other", None))
+
+    closable = open_names & close_names
+    if not closable:
+        return text, False
+
+    stack = []
+    edits = []
+    i = 0
+    while i < len(parsed):
+        match, kind, name = parsed[i]
+        if kind == "open" and name in closable:
+            stack.append(name)
+            i += 1
+            continue
+        if kind != "close" or name not in closable:
+            i += 1
+            continue
+
+        # Only reorder consecutive close tags. Moving a close across visible
+        # text could change which words a style applies to.
+        run = [parsed[i]]
+        j = i + 1
+        while (j < len(parsed) and parsed[j][1] == "close"
+               and parsed[j][2] in closable
+               and parsed[j][0].start() == run[-1][0].end()):
+            run.append(parsed[j])
+            j += 1
+
+        actual = [item[2] for item in run]
+        if len(stack) < len(run):
+            break
+        expected = list(reversed(stack[-len(run):]))
+        if sorted(actual) != sorted(expected):
+            break
+        if actual != expected:
+            replacement = "".join("{/%s}" % tag for tag in expected)
+            edits.append((run[0][0].start(), run[-1][0].end(), replacement))
+        del stack[-len(run):]
+        i = j
+
+    if not edits:
+        return text, False
+    for start, end, replacement in reversed(edits):
+        text = text[:start] + replacement + text[end:]
+    return text, True
+
+
+def fix_translation_tag_order(lang_dir, backup=None, log=None):
+    """Fix only safely reorderable closing-tag runs in generated translations."""
+    import core
+    import editor_store
+    import project
+
+    log = log or (lambda _message: None)
+    protected_by_file = editor_store.load_protected(lang_dir)
+    changed_lines = 0
+    for path in project.find_rpy_files(lang_dir):
+        rel = os.path.relpath(path, lang_dir).replace(os.sep, "/")
+        try:
+            lines = project.read_lines(path)
+        except Exception as exc:
+            log(tr("Автоисправление порядка тегов пропущено для {0}: {1}").format(rel, exc))
+            continue
+
+        protected = protected_by_file.get(rel, set())
+        file_changed = 0
+        out = list(lines)
+        for entry in core.find_translatable(out):
+            if entry["key"] in protected:
+                continue
+            current = entry.get("current_inner", "")
+            fixed, changed = fix_tag_closing_order(current)
+            if changed:
+                editor_store._set_inner(out, entry, fixed)
+                file_changed += 1
+
+        if not file_changed:
+            continue
+        if backup is not None and backup([path]) is not True:
+            continue
+        try:
+            project.write_lines(path, out)
+        except Exception as exc:
+            log(tr("Не удалось записать исправленный порядок тегов в {0}: {1}").format(rel, exc))
+            continue
+        changed_lines += file_changed
+
+    if changed_lines:
+        log(tr("Исправлен порядок закрывающих Ren’Py-тегов: {0}.").format(changed_lines))
+    return changed_lines
 
 
 def delete_line(lines, line_no):

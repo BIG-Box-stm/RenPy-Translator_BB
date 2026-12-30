@@ -8,11 +8,12 @@
 ![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-purple)
 ![Python](https://img.shields.io/badge/Python-3.*-cyan)
 
-**How to download:** click the button [![Release](https://img.shields.io/github/v/release/BIG-Box-stm/RenPy-Translator_BB?color=brightgreen)](https://github.com/BIG-Box-stm/RenPy-Translator_BB/releases/latest), then download the «Source code (zip)» file.
+**How to download: ** click the button [![Release](https://img.shields.io/github/v/release/BIG-Box-stm/RenPy-Translator_BB?color=brightgreen)](https://github.com/BIG-Box-stm/RenPy-Translator_BB/releases/latest), then download the «Source code (zip)» file.
 
-**See the quick start guide:** [![Quick Start](https://img.shields.io/badge/Quick_Start_Guide-en-orange)](QUICKSTART-en.md) [![Quick Start](https://img.shields.io/badge/Quick_Start_Guide-ru-orange)](QUICKSTART-ru.md)
+**See the quick start guide: ** [![Quick Start en](https://img.shields.io/badge/Quick_Start_Guide-en-orange)](QUICKSTART-en.md) [![Quick Start ru](https://img.shields.io/badge/Quick_Start_Guide-ru-orange)](QUICKSTART-ru.md)
 
-**Версия README на Русском языке [![README-ru](https://img.shields.io/badge/README-ru-orange)](README-ru.md)**
+**Версия README на Русском языке: ** [![README-ru](https://img.shields.io/badge/README-ru-orange)](README-ru.md)
+**Посмотрите мои уже готовые переводы Ren'Py на русский язык: ** [![Google Drive](https://img.shields.io/badge/Google_Drive-ru-00A876)](https://drive.google.com/drive/folders/1Bm7P3BoA91cWhSGhjkno40WBqQ_sy1J9?usp=sharing)
 
 </div>
 
@@ -24,7 +25,7 @@ RenPy-Translator\_BB is a multifunctional program for preparing and localizing g
 
 RenPy-Translator\_BB supports local neural language models, the local LibreTranslate dictionary, and the online Google Translate and DeepL translation services.
 
-The program automates several localization steps: extracting `.rpa` game archives, decompiling `.rpyc` scripts, fixing syntax damaged during decompilation, creating Ren'Py translation files, translating text (screens, dialogue, and character names), and adding fonts that support the target language. It also includes a game save editor.
+The program automates several localization steps: extracting `.rpa` game archives, decompiling `.rpyc` scripts, fixing syntax damaged during decompilation, creating Ren'Py translation files, translating text (screens, dialogue, and character names), automatic text check after translation and adding fonts that support the target language. It also includes a game save editor.
 
 Previously, translating a game meant downloading and installing several different programs from various sources, running each one individually, figuring out what it did and what kind of output to expect, troubleshooting errors (for which solutions often couldn't be found), and manually translating everything via an online translator—which usually resulted in mediocre quality. I have consolidated all these steps into a single interface, added several custom scripts and functions, and integrated everything so that it works seamlessly together. Simply follow the guide below, and you’ll be able to translate any game built on the Ren'Py engine with just a few clicks.
 
@@ -71,14 +72,18 @@ The language-switching button is located in the upper-right part of the program.
 - Downloads `unrpyc` when needed (with the user's consent) and decompiles `.rpyc` scripts into readable `.rpy` files.
 - Option to decompile existing `.rpy` files again using the `--clobber` parameter.
 - Deletes the original `.rpa` files after successful extraction, with a check that extraction is complete.
+- Automatic repair of broken syntax during the decompilation of `.rpyc` files.
+- Automatic correction of mismatches between block IDs and string identifiers in the generated files and those in the game.
 
 ### Localization Creation
 
 - Generates translation files using the official Ren'Py SDK.
 - Automatically selects the SDK based on the Ren'Py version detected in the game. Manual selection is available if needed.
 - Experimental generation of translation files using the built-in tool without the SDK.
+- Generating translation files by launching the game and intercepting the text strings that load along with it.
 - Selection of source and target languages.
 - Creates a separate localization folder at `game/tl/<translation-code>`.
+- There is full support for the Arabic language (RTL), as well as for Japanese and Korean (line-breaking rules).
 
 ### Text Translation
 
@@ -88,7 +93,7 @@ Translation can be performed offline or online using one of the following transl
 - Google Cloud Translation API - enabled by entering a Google API key.
 - DeepL API - official API, a key is required.
 - LibreTranslate - machine translation using a dictionary.
-- Translate Gemma and Gemma 4 - local neural models.
+- Translate Gemma and Gemma 4 - local neural models - it is precisely these that are emphasized in this program.
 
 ### Additional Processing
 
@@ -96,32 +101,24 @@ Translation can be performed offline or online using one of the following transl
 - Caches results separately for each translator.
 - Accounts for the speaker's gender and grammatical gender for languages where word forms vary depending on whether the speaker is male or female.
 - Extracts character names for additional translation.
+- Checking localized strings after translation.
+- Verifying localized strings using Ren'Py Lint.
 - Allows manual review and editing of translations.
 - Exports and imports strings for additional translation outside the program.
 - Copies fonts and adds a language selector to the game's menu.
 - Edits save files.
+- Automatic language activation in-game, with no need for manual switching.
+
+Once the translation is complete, a brief summary of the translator's work will be provided. The issues flagged during the review process are not necessarily translation errors; this category includes any segments that appear suspicious - even those that do not actually require translation, such as an ellipsis ("...") within a line of dialogue.
 
 ---
 
 ## How to use the program
 
-The main workflow in two images (click on an image to enlarge):
+> [!IMPORTANT]
+> Starting with version 1.5, the program launches in "light" mode by default; this is now the primary operating mode. To display all available settings, enable the "Expert mode" checkbox. The following sections will focus on explaining "Expert mode" to help you better understand how the program works.
 
-<p align="center">
-  <img src="RenPy-Translator_BB/images/wizard.png" width="350" alt="Wizard"> -> <img src="RenPy-Translator_BB/images/main.png" width="450" alt="Main-Window">
-</p>
-
-0. Launch the program, check the box for Ren'Py SDK 7 or 8 (depending on the game—you can check the version in the game's settings menu; alternatively, you can select both SDKs if you intend to translate other games as well), and choose the translation engine based on the recommendations provided. Confirm the download.
-1. Select the game folder in the program window.
-2. Click «Prepare Game (extract .rpa / .rpyc)».
-3. Select the source and target languages.
-4. Click «Generate Translation Files».
-5. Select and start a translator.
-6. Click «Start Translation».
-7. Once translation is complete, click «Update Fonts, Enable Language» (if you also want translated names, check «Apply Localized Names»).
-8. Launch the game, open Settings, and enable the desired language (a new option will be available).
-
-Basic workflow, step-by-step (click on an image to enlarge):
+Click on the image to enlarge.
 
 ### Initial Launch and Installation
 
@@ -131,7 +128,43 @@ Basic workflow, step-by-step (click on an image to enlarge):
 
 1. Extract the program archive into a separate folder.
 2. Run `RenPy_Translator.bat`.
-3. Follow the instructions in the "Installation Wizard" that appears: select the required components and agree to their installation.
+3. Follow the instructions in the "Installation Wizard" that appears: select the components you need (Ren'Py SDK, LibreTranslate, Gemma 4, Llama.cpp) and agree to their installation. Descriptions of what each component is for and which one is best suited for a particular purpose are provided directly within the installation wizard.
+
+### Easy Mode
+
+<p align="center">
+  <img src="RenPy-Translator_BB/images/easy-mode.png" width="450" alt="easy-mode">
+</p>
+
+Once all necessary components have been installed via the setup wizard, the program's main window will open. To begin translating a game, follow these steps:
+1. In the «Game Folder» field, click «Browse…».
+2. Select the game's root folder.
+3. Select the «Original Language» (the game's current language).
+4. Select the «Target Language» (the language you want to translate the game into).
+5. From the «Translator» drop-down menu, choose the translation engine to be used for localizing the game.
+6. Click the «Start Translation» button.
+7. Once the translation process is complete, launch the game and continue playing—it is now localized.
+\*. To view all available settings and customize the program further, check the «Expert Mode» box.
+
+In this mode, once the translation is finished, the program automatically updates the fonts, adds and enables the target language within the game, and closes the translation engine. When you launch the game, it will already be in the target language; no further adjustments are required. This mode effectively implements a "one-click" translation process.
+
+### Expert mode
+
+<p align="center">
+  <img src="RenPy-Translator_BB/images/main.png" width="450" alt="main">
+</p>
+
+Once all the necessary components have been installed via the setup wizard and "Expert Mode" has been enabled, an advanced program window will open, displaying all settings and parameters. To begin translating the game, follow these steps:
+1. Select the game folder in the program window.
+2. Click «Prepare Game (extract .rpa / .rpyc)».
+3. Select the source and target languages.
+4. Click «Generate Translation Files».
+5. Select and start a translator.
+6. Click «Start Translation».
+7. Once translation is complete, click «Update Fonts, Enable Language» (if you also want translated names, check «Apply Localized Names»).
+8. Launch the game and continue playing—it is now localized.
+
+Basic workflow, step-by-step:
 
 ### Select a Game
 
@@ -193,7 +226,7 @@ This section covers the setup process specifically for the TranslateGemma and Ge
 Once the translation is complete (a corresponding message will appear in the log), use the following features:
 
 1. Select the font you wish to add to the game from the drop-down menu (you can choose a font from the program's folder or one installed on your Windows system).
-2. Click the «Update fonts, enable language" button; this will add the font to the game and include a new language-selection option in the game's settings menu. You **must** click this button; otherwise, the translation will not appear in the game.
+2. Click the «Update fonts, enable language" button; this will add the font to the game and include a new language-selection option in the game's settings menu. The target language (the language into which the game has been translated) is automatically activated when the game is launched. You **must** click this button; otherwise, the translation will not appear in the game.
 3. «Apply localized names» checkbox (optional): check this box if you want character names to be translated in addition to the text itself; unchecking it will restore the original names.
 
 ---
@@ -328,9 +361,6 @@ This button becomes available after you select a game folder. After archives are
 
 The «Language Settings» section contains three fields: the language to translate from («Source Language»), the target language («Target Language»), and an informational value («Translation Code»), which is filled in automatically.
 
-> [!NOTE]
-> Languages supported in the current version: **English, Russian, Ukrainian, German, French, Spanish, Italian, Polish, Portuguese, Chinese, Japanese, Korean, Turkish, Arabic, Hindi, Indonesian, and Vietnamese.**
-
 ### «Generate Translation Files» Button
 
 It is recommended that you create translation files using the official Ren'Py SDK - that is, with this button. This allows Ren'Py's own rules to be used when generating identifiers for translatable strings and ensures that the files are created correctly.
@@ -343,14 +373,14 @@ The result will be placed in the game's `game/tl/<translation-code>/` folder. Af
 
 ### «Experimental - Create Without SDK» Button
 
-This mode creates translation files without using the Ren'Py SDK. Some games cause the Ren'Py SDK to fail when creating translation files, or have built-in anti-piracy protection (which blocks launching the game outside the store launcher), in such cases, the SDK may also finish without producing any results. This generator was created for these situations. It can imitate the official tools and parse `.rpy` files independently while preserving the same syntax. It works somewhat less reliably, but is more universal and supports significantly more games.
+This mode creates translation files by bypassing the Ren'Py SDK. In some games, the Ren'Py SDK may throw an error when attempting to generate translation files, or the game might include built-in anti-piracy protection (preventing it from launching unless started via a store launcher)—in such cases, the SDK will also fail to produce any results. This generator was created for these scenarios; it mimics the official toolset by parsing `.rpy` files independently while maintaining the original syntax. Although it may be slightly less precise, it is more versatile and supports a significantly wider range of games. It is based on the latest versions of the corresponding SDKs (Ren'Py SDK 6, 7, 8) and preserves both the identifiers of translation blocks and the file structure almost entirely.
 
 This mode is not affiliated with the official SDK, and an exact match with SDK output is not guaranteed. The generator was developed by analyzing how the SDK transforms `.rpy` files and what output it produces.
 
 The result is also placed in the game's `game/tl/<translation-code>/` folder. After successful generation, the program attempts to collect character names into a separate `_character_names.txt` file inside the localization folder for additional translation.
 
 > [!IMPORTANT]
->  At the time this README was written, the results were almost identical (a difference of approximately 6-10 lines in a game containing 30,000 lines). Although this option does not require downloading an additional 300-600 MB SDK and generation is several times faster, use it only as an experimental alternative when the regular SDK fails, rather than as a permanent replacement for every game, to avoid possible errors.
+> At the time of writing this README, the results are nearly identical (with a discrepancy of approximately 6–10 lines in a file of 30,000 lines—based on average values ​​and testing across more than 30 games). Although this method eliminates the need to download an additional 300–600 MB SDK and is significantly faster, it should be used only as an alternative—specifically in cases where the standard SDK fails to generate the files—rather than as a permanent replacement for all games, to avoid potential errors.
 
 ### WMIC Compatibility
 
@@ -544,11 +574,12 @@ After translation is complete, be sure to click «Update Fonts, Enable Language�
 1. Copies a set of fonts from the program's `game/fonts` folder into the selected game.
 2. Creates a separate file, `game/_RenPy-Translator-BB-font_styles_<translation-code>.rpy`, containing Ren'Py font settings and any custom styles discovered.
 3. Locates the game's settings file—by filename and/or content—and adds a language selection button to the game's settings menu (this option can be placed anywhere on the screen or within any tab).
+4. Creates a file `game/zz_translator_default_language.rpy` with reconfiguring the default language for the game. At launch, the game will already be in the target language.
 
 Before doing this, select one of the fonts from the drop-down list below the button; this font will then be transferred into the game.
 
 > [!IMPORTANT]
-> Not all games include a font that supports the target language. The program includes a font that covers the largest possible number of languages and, in my opinion, is suitable for a text-based game. If you do not like the included font, choose another font that you prefer (the section below explains where to put fonts) and click «Update Fonts, Enable Language» again.
+> Not all games include a font that supports the target language. The program includes a font that covers the largest possible number of languages (and, in my opinion, is suitable for a text-based game). For Arabic, Korean, and Hindi, the standard Noto Sans font is used. If you do not like the included font, choose another font that you prefer (the section below explains where to put fonts) and click «Update Fonts, Enable Language» again.
 
 ### Where to Put the Font Set
 
@@ -590,8 +621,8 @@ You can also open a context menu containing these items by right-clicking the ta
 
 The translation models included in the program are not as "smart" as cloud models such as ChatGPT, Claude, Gemini, and so on. The Translation Editor has an «Export/Import Lines» button that offers two actions:
 
-1. «Export Lines to .txt» - saves the original text from the «Suspicious» and «Untranslated» groups, along with the prompt selected in the main program window, to a `.txt` document. You can upload this file to any language model, all the data and instructions are already included. The model will return a translated file.
-2. «Import Translated .txt» - after the neural model returns a file containing the translated lines, click this button and load the file back into the program. Do not change the identifiers, structure, or order of the records. The program checks the translations against the instructions, lines that pass validation are applied and written to the game. The remaining lines are marked as «Note».
+1. «Export Lines to .txt / .XLSX» - saves the original text from the «Suspicious» and «Untranslated» groups, along with the prompt selected in the main program window, to a text document. You can upload this file to any language model, all the data and instructions are already included. The model will return a translated file.
+2. «Import Translated .txt / .XLSX» - after the neural model returns a file containing the translated lines, click this button and load the file back into the program. Do not change the identifiers, structure, or order of the records. The program checks the translations against the instructions, lines that pass validation are applied and written to the game. The remaining lines are marked as «Note».
 
 An option for cases where there are a great many lines, and you either can’t be bothered to edit them manually or simply have no desire to do so.
 

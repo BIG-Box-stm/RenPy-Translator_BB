@@ -385,6 +385,16 @@ def write_language_settings(game_dir, lang, log):
     log(tr("  Добавлены настройки языка: {0}.").format(path))
 
 
+def write_default_language(game_dir, lang, log):
+    """Set the translated language as the game's launch language."""
+    if not lang or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", lang):
+        raise ValueError(tr("Недопустимый код языка Ren'Py: {0}").format(lang))
+    path = os.path.join(game_dir, "zz_translator_default_language.rpy")
+    write_text(path, 'define config.language = "{0}"\n'.format(lang))
+    log(tr("  Язык запуска игры установлен: {0}.").format(lang))
+    return path
+
+
 # ---------------------------------------------------------------------------
 # screens.rpy — выбор языка в настройках
 # ---------------------------------------------------------------------------

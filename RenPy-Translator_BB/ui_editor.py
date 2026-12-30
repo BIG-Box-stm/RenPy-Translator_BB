@@ -31,18 +31,23 @@ Ctrl/Shift) и нажать «Перевод не требуется» (или �
 
 from i18n import mark, tr
 import os
+import bisect
+import math
 import tkinter as tk
+import unicodedata
+from tkinter import font as tkfont
 from tkinter import filedialog, messagebox, ttk
 
 import core
 import editor_store
 import prompts
+import xlsx_transfer
 
 MAX_ROWS = 3000
 # Названия фильтров и «Все файлы» — ключи перевода; на экране они показываются
 # через tr() и сравниваются через self.F / self.ALL (см. EditorWindow.__init__).
-FILTER_KEYS = [mark("Не переведённые"), mark("Все строки"), mark("Правленные вручную"),
-               mark("Перевод не требуется"), mark("Подозрительные"), mark("Имена"),
+FILTER_KEYS = [mark("Подозрительные"), mark("Не переведённые"), mark("Все строки"),
+               mark("Правленные вручную"), mark("Перевод не требуется"), mark("Имена"),
                mark("Система")]
 ALL_FILES = mark("Все файлы")
 
@@ -58,9 +63,297 @@ def _group(pairs):
     return grouped
 
 
+class VariableRows(ttk.Frame):
+    """Scrollable table whose rows can have independent wrapped heights."""
+    WEIGHTS = (16, 8, 28, 32, 16)
+
+    def __init__(self, master, columns, titles, sort_callback, activate_callback, context_callback):
+        super().__init__(master)
+        self.columns = columns
+        self.titles = titles
+        self.sort_callback = sort_callback
+        self.activate_callback = activate_callback
+        self.context_callback = context_callback
+        self.row_widgets = {}
+        self.row_values = {}
+        self.row_tags = {}
+        self.item_order = []
+        self.row_heights = []
+        self.row_starts = []
+        self.window_items = {}
+        self.selected = []
+        self.anchor_iid = None
+        self._resize_after = None
+        self.column_widths = [200, 100, 360, 360, 200]
+
+        self.header = ttk.Frame(self)
+        self.header.pack(fill="x")
+        self.header_buttons = []
+        for index, (column, title) in enumerate(zip(columns, titles)):
+            button = ttk.Button(self.header, text=title, command=lambda c=column: sort_callback(c))
+            button.grid(row=0, column=index, sticky="nsew")
+            self.header_buttons.append(button)
+            self.header.columnconfigure(index, weight=self.WEIGHTS[index], uniform="columns")
+
+        body = ttk.Frame(self)
+        body.pack(fill="both", expand=True)
+        self.canvas = tk.Canvas(body, highlightthickness=0, background="white")
+        self.vscroll = ttk.Scrollbar(body, orient="vertical", command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=self.vscroll.set)
+        self.canvas.configure(yscrollincrement=40)
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.vscroll.pack(side="right", fill="y")
+        # Direct Canvas children keep virtualization effective: only rows in
+        # and around the viewport exist as Tk widgets.
+        self.canvas.bind("<Configure>", self._resize_columns)
+        self.canvas.bind("<MouseWheel>", self._on_wheel)
+        self.canvas.bind("<Button-4>", self._on_wheel)
+        self.canvas.bind("<Button-5>", self._on_wheel)
+        self.canvas.configure(yscrollcommand=self._on_yview)
+        self.row_font = tkfont.nametofont("TkDefaultFont")
+
+    def _on_yview(self, *args):
+        self.vscroll.set(*args)
+        self._schedule_visible_render()
+
+    def _resize_columns(self, event):
+        width = max(700, event.width - 2)
+        total = sum(self.WEIGHTS)
+        self.column_widths = [max(50, int(width * weight / total)) for weight in self.WEIGHTS]
+        self.column_widths[-1] += width - sum(self.column_widths)
+        for child in self.row_widgets.values():
+            for index, label in enumerate(child._cell_labels):
+                label.configure(wraplength=max(45, self.column_widths[index] - 18))
+                child.columnconfigure(index, minsize=self.column_widths[index],
+                                      weight=self.WEIGHTS[index], uniform="columns")
+        for index, button in enumerate(self.header_buttons):
+            self.header.columnconfigure(index, minsize=self.column_widths[index],
+                                        weight=self.WEIGHTS[index], uniform="columns")
+            button.configure(width=max(8, self.column_widths[index] // 9))
+        if self.item_order:
+            if self._resize_after is not None:
+                self.after_cancel(self._resize_after)
+            self._resize_after = self.after(120, self._finish_resize)
+
+    def _finish_resize(self):
+        self._resize_after = None
+        if self.winfo_exists():
+            self.finish_rows()
+
+    def _on_wheel(self, event):
+        if getattr(event, "num", None) == 4:
+            steps = -3
+        elif getattr(event, "num", None) == 5:
+            steps = 3
+        else:
+            delta = getattr(event, "delta", 0)
+            steps = -int(delta / 120) * 3
+            if not steps and delta:
+                steps = -1 if delta > 0 else 1
+        if steps:
+            self.canvas.yview_scroll(steps, "units")
+            self._schedule_visible_render()
+        return "break"
+
+    def _bind_wheel(self, widget):
+        widget.bind("<MouseWheel>", self._on_wheel)
+        widget.bind("<Button-4>", self._on_wheel)
+        widget.bind("<Button-5>", self._on_wheel)
+
+    def _schedule_visible_render(self, _event=None):
+        if getattr(self, "_visible_after", None) is None:
+            self._visible_after = self.after_idle(self._render_visible)
+
+    def finish_rows(self):
+        """Measure rows cheaply and draw only the visible rows plus a small buffer."""
+        if not self.item_order:
+            self.row_heights = []
+            self.row_starts = [0]
+            self.canvas.configure(scrollregion=(0, 0, max(1, self.canvas.winfo_width()), 1))
+            return
+        line_height = self.row_font.metrics("linespace")
+        heights = []
+        for iid in self.item_order:
+            max_lines = 1
+            for index, value in enumerate(self.row_values[iid]):
+                width = max(45, self.column_widths[index] - 18)
+                capacity = max(6, int(width / 7.5))
+                text = str(value)
+                lines = 0
+                for paragraph in text.splitlines() or [""]:
+                    units = sum(2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+                                for char in paragraph)
+                    lines += max(1, int(math.ceil(float(units) / capacity)))
+                max_lines = max(max_lines, lines)
+            heights.append(max(28, max_lines * line_height + 12))
+        self.row_heights = heights
+        self.row_starts = [0]
+        for height in heights:
+            self.row_starts.append(self.row_starts[-1] + height)
+        self.canvas.configure(scrollregion=(0, 0, max(1, self.canvas.winfo_width()), self.row_starts[-1]))
+        self._render_visible()
+
+    def _render_visible(self, _event=None):
+        self._visible_after = None
+        count = len(self.item_order)
+        if not count:
+            for frame in list(self.row_widgets.values()):
+                frame.destroy()
+            self.row_widgets.clear()
+            self.window_items.clear()
+            return
+        top = self.canvas.canvasy(0)
+        bottom = top + max(1, self.canvas.winfo_height())
+        first = max(0, bisect.bisect_right(self.row_starts, top) - 2)
+        last = min(count, bisect.bisect_left(self.row_starts, bottom) + 2)
+        wanted = set(self.item_order[first:last])
+        for iid in list(self.row_widgets):
+            if iid not in wanted:
+                window_id = self.window_items.pop(iid, None)
+                if window_id is not None:
+                    self.canvas.delete(window_id)
+                self.row_widgets.pop(iid).destroy()
+        width = max(1, self.canvas.winfo_width() - 2)
+        for index in range(first, last):
+            iid = self.item_order[index]
+            frame = self.row_widgets.get(iid)
+            if frame is None:
+                frame = self._make_row(iid)
+                self.row_widgets[iid] = frame
+                self.window_items[iid] = self.canvas.create_window(
+                    0, self.row_starts[index], anchor="nw", window=frame,
+                    width=width, height=self.row_heights[index])
+            else:
+                self.canvas.coords(self.window_items[iid], 0, self.row_starts[index])
+                self.canvas.itemconfigure(self.window_items[iid], width=width,
+                                          height=self.row_heights[index])
+        self._paint_selection()
+
+    def _make_row(self, iid):
+        frame = tk.Frame(self.canvas, bd=0, highlightthickness=1, highlightbackground="#d8d8d8")
+        labels = []
+        values = self.row_values[iid]
+        for index, value in enumerate(values):
+            label = tk.Label(frame, text=value, anchor="nw", justify="left", padx=8, pady=5,
+                             wraplength=max(45, self.column_widths[index] - 18),
+                             font="TkDefaultFont", bd=0)
+            label.grid(row=0, column=index, sticky="nsew")
+            frame.columnconfigure(index, minsize=self.column_widths[index],
+                                  weight=self.WEIGHTS[index], uniform="columns")
+            labels.append(label)
+            label.bind("<Button-1>", lambda event, key=iid: self._select(event, key))
+            if index == 3:
+                label.bind("<Double-1>", lambda _event, key=iid: self.activate_callback(key))
+            label.bind("<Button-3>", lambda event, key=iid: self.context_callback(event, key))
+            self._bind_wheel(label)
+        frame._cell_labels = labels
+        self._bind_wheel(frame)
+        return frame
+
+    def set_sort_indicator(self, column, direction):
+        arrows = {"asc": "▲", "desc": "▼", None: ""}
+        for name, button, title in zip(self.columns, self.header_buttons, self.titles):
+            mark = arrows[direction] if name == column else ""
+            button.configure(text=(title + ("  " + mark if mark else "")))
+
+    def clear(self):
+        for widget in self.row_widgets.values():
+            widget.destroy()
+        for window_id in self.window_items.values():
+            self.canvas.delete(window_id)
+        self.row_widgets.clear()
+        self.row_values.clear()
+        self.row_tags.clear()
+        self.item_order.clear()
+        self.row_heights.clear()
+        self.row_starts.clear()
+        self.window_items.clear()
+        self.selected = []
+        self.canvas.configure(scrollregion=(0, 0, max(1, self.canvas.winfo_width()), 1))
+
+    def insert_row(self, iid, values, tags=()):
+        self.row_values[iid] = values
+        self.row_tags[iid] = tags
+        self.item_order.append(iid)
+
+    def update_row(self, iid, values, tags=()):
+        frame = self.row_widgets.get(iid)
+        if not frame:
+            self.row_values[iid] = values
+            self.row_tags[iid] = tags
+            self.finish_rows()
+            return
+        self.row_values[iid] = values
+        self.row_tags[iid] = tags
+        for label, value in zip(frame._cell_labels, values):
+            label.configure(text=value)
+        self._paint_selection()
+        self.finish_rows()
+
+    def _select(self, event, iid):
+        ids = self.item_order
+        if event.state & 0x0001 and self.anchor_iid in ids:
+            first, last = sorted((ids.index(self.anchor_iid), ids.index(iid)))
+            self.selected = ids[first:last + 1]
+        elif event.state & 0x0004:
+            self.selected = [key for key in self.selected if key != iid] if iid in self.selected else self.selected + [iid]
+            self.anchor_iid = iid
+        else:
+            self.selected = [iid]
+            self.anchor_iid = iid
+        self._paint_selection()
+
+    def _paint_selection(self):
+        for iid, frame in self.row_widgets.items():
+            tags = self.row_tags.get(iid, ())
+            if iid in self.selected:
+                bg, fg = "#0878d1", "white"
+            elif "edited" in tags:
+                bg, fg = "#e6f4ea", "black"
+            elif "skipped" in tags:
+                bg, fg = "#e8eefc", "black"
+            else:
+                bg, fg = "white", "black"
+            frame.configure(background=bg)
+            for label in getattr(frame, "_cell_labels", ()):
+                label.configure(background=bg, foreground=fg)
+
+    def selection(self):
+        return tuple(self.selected)
+
+    def selection_set(self, iid):
+        self.selected = [iid] if iid in self.row_widgets else []
+        self.anchor_iid = iid
+        self._paint_selection()
+
+    def get_children(self):
+        return tuple(self.row_widgets)
+
+    def yview(self):
+        return self.canvas.yview()
+
+    def yview_moveto(self, fraction):
+        self.canvas.yview_moveto(fraction)
+
+    def edit_widget(self, iid, column):
+        frame = self.row_widgets.get(iid)
+        if not frame:
+            return None
+        label = frame._cell_labels[column]
+        entry = ttk.Entry(label)
+        entry.insert(0, self.row_values[iid][column])
+        entry.place(x=0, y=0, relwidth=1, relheight=1)
+        entry.lift()
+        return entry
+
+    def bind(self, sequence=None, func=None, add=None):
+        return super().bind(sequence, func, add)
+
+
 class EditorWindow(tk.Toplevel):
     def __init__(self, master, lang_dir, lang_folder, log=None, dest_code=None,
-                 export_dir=None, prompt_loader=None):
+                 export_dir=None, prompt_loader=None, initial_size=None,
+                 on_geometry_save=None):
         super().__init__(master)
         self.export_dir = export_dir or os.getcwd()
         # prompt_loader() -> (текст выбранного в главном окне промпта | None, код языка
@@ -68,7 +361,14 @@ class EditorWindow(tk.Toplevel):
         self.prompt_loader = prompt_loader
         self.import_notes = {}     # (rel, key) -> причина, по которой строка осталась после импорта
         self.title(tr("Редактор переводов"))
-        self.geometry("1300x650")
+        try:
+            width, height = (initial_size or (1300, 650))
+            width, height = max(900, int(width)), max(480, int(height))
+        except (TypeError, ValueError):
+            width, height = 1300, 650
+        self.geometry("%sx%s" % (width, height))
+        self.minsize(900, 480)
+        self.on_geometry_save = on_geometry_save
         self.lang_dir = lang_dir
         self.lang_folder = lang_folder
         self.dest_code = dest_code     # язык перевода (для проверки «Подозрительные»)
@@ -82,9 +382,13 @@ class EditorWindow(tk.Toplevel):
         self.rows = []         # результат editor_store.scan()
         self.iid_row = {}      # iid -> строка из self.rows
         self.info_base = ""
+        self.sort_column = None
+        self.sort_reverse = False
+        self._data_refresh_after = None
 
         self.F = {k: tr(k) for k in FILTER_KEYS}   # ключ -> название на языке интерфейса
         self.ALL = tr(ALL_FILES)
+        self.file_rel_by_display = {}
         self.filter_var = tk.StringVar(value=self.F[FILTER_KEYS[0]])
         self.file_var = tk.StringVar(value=self.ALL)
         self.search = tk.StringVar()
@@ -101,7 +405,7 @@ class EditorWindow(tk.Toplevel):
         ttk.Label(top, text=tr("Поиск:")).pack(side="left", padx=(12, 0))
         ttk.Entry(top, textvariable=self.search, width=24).pack(side="left", padx=6)
         for v in (self.filter_var, self.file_var, self.search):
-            v.trace_add("write", lambda *a: self.refresh())
+            v.trace_add("write", lambda *a: self._schedule_data_refresh())
         ttk.Button(top, text=tr("Применить"), command=self.apply).pack(side="right")
         ttk.Button(top, text=tr("Обновить список"), command=self.reload).pack(side="right", padx=(0, 8))
         ttk.Button(top, text=tr("Экспорт/импорт строк"), command=self.export_import).pack(side="right", padx=(0, 8))
@@ -115,33 +419,20 @@ class EditorWindow(tk.Toplevel):
         ttk.Label(
             bar2,
             text=tr("Выделите строки (Ctrl/Shift — несколько). Правый щелчок — то же меню."),
-        ).pack(side="left", padx=(12, 0))
+        ).pack(side="left", padx=(12, 0), fill="x", expand=True)
+        self.info = ttk.Label(bar2, text="", anchor="e")
+        self.info.pack(side="right", padx=(8, 0))
 
         cols = ("file", "who", "src", "tr", "note")
-        self.tree = ttk.Treeview(self, columns=cols, show="headings", selectmode="extended")
-        for c, title, w, stretch in (
-            ("file", tr("Файл"), 200, False),
-            ("who", tr("Говорящий"), 100, False),
-            ("src", tr("Оригинал строки"), 360, True),
-            ("tr", tr("Перевод (двойной щелчок — править)"), 360, True),
-            ("note", tr("Замечание"), 200, False),
-        ):
-            self.tree.heading(c, text=title)
-            self.tree.column(c, width=w, anchor="w", stretch=stretch)
-        self.tree.tag_configure("edited", background="#e6f4ea")
-        self.tree.tag_configure("skipped", background="#e8eefc")
-        sb = ttk.Scrollbar(self, orient="vertical", command=self.tree.yview)
-        self.tree.configure(yscrollcommand=sb.set)
-        self.tree.pack(side="left", fill="both", expand=True, padx=(8, 0), pady=6)
-        sb.pack(side="left", fill="y", pady=6, padx=(0, 8))
-        self.tree.bind("<Double-1>", self.on_double)
-        self.tree.bind("<Button-3>", self.on_right_click)
+        titles = (tr("Файл"), tr("Говорящий"), tr("Оригинал строки"),
+                  tr("Перевод (двойной щелчок — править)"), tr("Замечание"))
+        self.tree = VariableRows(self, cols, titles, self.sort_by,
+                                 self.on_double, self.on_right_click)
+        self.tree.pack(fill="both", expand=True, padx=8, pady=6)
         self.menu = tk.Menu(self, tearoff=0)
         self.menu.add_command(label=tr("Переведено корректно"), command=self.mark_confirm_selected)
         self.menu.add_command(label=tr("Перевод не требуется"), command=self.mark_skip_selected)
         self.menu.add_command(label=tr("Снять отметку"), command=self.unmark_selected)
-        self.info = ttk.Label(self, text="")
-        self.info.pack(side="bottom", anchor="w", padx=8, pady=(0, 6))
         self.protocol("WM_DELETE_WINDOW", self.on_close)
         self.reload()
 
@@ -149,6 +440,9 @@ class EditorWindow(tk.Toplevel):
     def reload(self):
         self.rows = editor_store.scan(self.lang_dir, dest_code=self.dest_code)
         files = sorted({r["rel"] for r in self.rows})
+        self.file_rel_by_display = {
+            editor_store.display_path(self.lang_folder, rel): rel for rel in files
+        }
         self.file_combo.configure(values=[self.ALL] + [
             editor_store.display_path(self.lang_folder, f) for f in files])
         self.refresh()
@@ -199,7 +493,7 @@ class EditorWindow(tk.Toplevel):
             return False
         if mode == self.F["Система"] and not editor_store.is_system_rel(row["rel"]):
             return False
-        if only_file != self.ALL and editor_store.display_path(self.lang_folder, row["rel"]) != only_file:
+        if only_file != self.ALL and self.file_rel_by_display.get(only_file) != row["rel"]:
             return False
         if needle:
             hay = (row["rel"] + " " + row["orig"] + " " + self.shown_translation(row)).lower()
@@ -208,25 +502,56 @@ class EditorWindow(tk.Toplevel):
         return True
 
     def refresh(self):
-        self.tree.delete(*self.tree.get_children())
+        self.tree.clear()
         self.iid_row = {}
         needle = self.search.get().strip().lower()
         only_file = self.file_var.get()
         shown = total = 0
-        for row in self.rows:
+        ordered = self.rows
+        if self.sort_column:
+            col_index = {"file": 0, "who": 1, "src": 2, "tr": 3, "note": 4}[self.sort_column]
+            ordered = sorted(self.rows, key=lambda row: str(self.values_of(row)[col_index]).casefold(),
+                             reverse=self.sort_reverse)
+        matched = []
+        for row in ordered:
             if not self.match(row, needle, only_file):
                 continue
             total += 1
-            if shown >= MAX_ROWS:
-                continue
-            iid = self.tree.insert("", "end", values=self.values_of(row), tags=self.tags_of(row))
+            if len(matched) < MAX_ROWS:
+                matched.append(row)
+        for row in matched:
+            iid = str(len(self.iid_row))
+            self.tree.insert_row(iid, self.values_of(row), tags=self.tags_of(row))
             self.iid_row[iid] = row
             shown += 1
+        self.tree.finish_rows()
+        if self.sort_column:
+            self.tree.set_sort_indicator(self.sort_column, "desc" if self.sort_reverse else "asc")
+        else:
+            self.tree.set_sort_indicator(None, None)
         self.info_base = tr("Строк: {0}{1}").format(
             total,
             tr(" (показаны первые {0} — уточните фильтр или поиск)").format(MAX_ROWS) if total > shown else "",
         )
         self.update_info()
+
+    def sort_by(self, column):
+        if self.sort_column == column:
+            self.sort_reverse = not self.sort_reverse
+        else:
+            self.sort_column = column
+            self.sort_reverse = False
+        self.refresh()
+
+    def _schedule_data_refresh(self):
+        if self._data_refresh_after is not None:
+            self.after_cancel(self._data_refresh_after)
+        self._data_refresh_after = self.after(180, self._run_data_refresh)
+
+    def _run_data_refresh(self):
+        self._data_refresh_after = None
+        if self.winfo_exists():
+            self.refresh()
 
     def refresh_keep_scroll(self):
         pos = self.tree.yview()[0]
@@ -257,22 +582,20 @@ class EditorWindow(tk.Toplevel):
         return ()
 
     # ---- правка ---------------------------------------------------------
-    def on_double(self, event):
-        if self.tree.identify_column(event.x) != "#4":
-            return
-        iid = self.tree.identify_row(event.y)
+    def on_double(self, iid):
         if iid not in self.iid_row:
             return
         row = self.iid_row[iid]
-        x, y, w, h = self.tree.bbox(iid, "#4")
-        var = tk.StringVar(value=self.shown_translation(row))
-        ent = ttk.Entry(self.tree, textvariable=var)
-        ent.place(x=x, y=y, width=w, height=h)
+        ent = self.tree.edit_widget(iid, 3)
+        if ent is None:
+            return
         ent.focus_set()
         ent.icursor("end")
 
         def commit(_e=None):
-            value = var.get()
+            if not ent.winfo_exists():
+                return
+            value = ent.get()
             ent.destroy()
             if value.strip() == self.shown_translation(row).strip():
                 return
@@ -297,16 +620,15 @@ class EditorWindow(tk.Toplevel):
             self.skips.discard(k)
             if row["skip"]:
                 self.unskips.add(k)
-            self.tree.item(iid, values=self.values_of(row), tags=self.tags_of(row))
+            self.tree.update_row(iid, self.values_of(row), tags=self.tags_of(row))
             self.update_info()
 
         ent.bind("<Return>", commit)
         ent.bind("<Escape>", lambda _e: ent.destroy())
-        ent.bind("<FocusOut>", lambda _e: ent.destroy())
+        ent.bind("<FocusOut>", commit)
 
     # ---- «Перевод не требуется» ---------------------------------------------
-    def on_right_click(self, event):
-        iid = self.tree.identify_row(event.y)
+    def on_right_click(self, event, iid):
         if iid and iid not in self.tree.selection():
             self.tree.selection_set(iid)
         if self.tree.selection():
@@ -406,6 +728,10 @@ class EditorWindow(tk.Toplevel):
             self.do_export()
         elif choice == "import":
             self.do_import()
+        elif choice == "export_xlsx":
+            self.do_export_xlsx()
+        elif choice == "import_xlsx":
+            self.do_import_xlsx()
 
     def _ask_export_import(self):
         result = {"v": None}
@@ -415,11 +741,9 @@ class EditorWindow(tk.Toplevel):
         dlg.resizable(False, False)
         ttk.Label(
             dlg, justify="left", wraplength=480,
-            text=tr("Экспорт сохраняет в .txt оригиналы строк из групп «Подозрительные» и «Не "
-                    "переведённые» (с промптом из главного окна) — файл можно загрузить в "
-                    "нейросеть (ChatGPT, Gemini и т.п.). Импорт загружает обратно переведённый "
-                    "файл: строки, прошедшие проверки, записываются в игру и пропадают из "
-                    "списка, остальные остаются в редакторе."),
+            text=tr("Экспорт в .txt включает промпт и формат для нейросети. XLSX содержит те же строки "
+                    "на листе Translations, а промпт — на листе Prompt. Импорт обоих форматов "
+                    "записывает прошедшие проверку строки в игру; остальные остаются в редакторе."),
         ).pack(padx=16, pady=(14, 10), anchor="w")
 
         def pick(v):
@@ -429,6 +753,10 @@ class EditorWindow(tk.Toplevel):
         ttk.Button(dlg, text=tr("Экспортировать строки в .txt"), command=lambda: pick("export")).pack(
             fill="x", padx=16, pady=3)
         ttk.Button(dlg, text=tr("Импортировать переведённый .txt"), command=lambda: pick("import")).pack(
+            fill="x", padx=16, pady=3)
+        ttk.Button(dlg, text=tr("Экспортировать строки в .XLSX"), command=lambda: pick("export_xlsx")).pack(
+            fill="x", padx=16, pady=3)
+        ttk.Button(dlg, text=tr("Импортировать переведённый .XLSX"), command=lambda: pick("import_xlsx")).pack(
             fill="x", padx=16, pady=3)
         ttk.Button(dlg, text=tr("Отмена"), command=dlg.destroy).pack(fill="x", padx=16, pady=(8, 14))
         dlg.protocol("WM_DELETE_WINDOW", dlg.destroy)
@@ -467,8 +795,8 @@ class EditorWindow(tk.Toplevel):
         messagebox.showinfo(
             tr("Экспорт/импорт строк"),
             tr("Экспортировано записей: {0} (одинаковые оригиналы одного говорящего — один раз).\n"
-               "Файл: {1}\n\nЗагрузите файл в нейросеть целиком, ответ сохраните в .txt и "
-               "импортируйте его обратно этой же кнопкой.").format(len(entries), path) + note)
+               "Файл: {1}\n\nЗаполните переводы в файле и импортируйте его обратно этой же кнопкой.").format(
+                   len(entries), path) + note)
 
     def do_import(self):
         path = filedialog.askopenfilename(
@@ -483,11 +811,63 @@ class EditorWindow(tk.Toplevel):
             messagebox.showerror(tr("Экспорт/импорт строк"), tr("Не удалось прочитать файл: {0}").format(e))
             return
         entries = editor_store.parse_import_text(text)
+        self._import_entries(entries, path)
+
+    def do_export_xlsx(self):
+        entries = editor_store.export_entries(self.rows)
+        if not entries:
+            messagebox.showinfo(
+                tr("Экспорт/импорт строк"),
+                tr("Нечего экспортировать: в группах «Подозрительные» и «Не "
+                   "переведённые» нет строк."))
+            return
+        initial = {}
+        for row in self.rows:
+            if row["manual"] or row["skip"] or not (row["untranslated"] or row["suspicious"]):
+                continue
+            key = (row["who"], row["orig"].strip())
+            value = self.shown_translation(row).strip()
+            initial[key] = "" if value == row["orig"].strip() else value
+        prompt_text, _src_code, _dest_code = (None, None, self.dest_code)
+        if self.prompt_loader:
+            try:
+                prompt_text, _src_code, _dest_code = self.prompt_loader()
+            except Exception as e:
+                self.log(tr("Не удалось получить промпт для экспорта: {0}").format(e))
+        base_path = editor_store.export_file_path(self.export_dir, self.lang_dir)
+        path = os.path.splitext(base_path)[0] + ".xlsx"
+        try:
+            xlsx_transfer.write(path, entries, initial, prompt_text=prompt_text)
+        except Exception as e:
+            messagebox.showerror(tr("Экспорт/импорт строк"), tr("Не удалось сохранить файл: {0}").format(e))
+            return
+        self.log(tr("Экспорт строк: {0} записей -> {1}").format(len(entries), path))
+        note = "" if prompt_text else "\n\n" + tr(
+            "Внимание: выбранный в главном окне промпт не найден — в файле только пояснение формата.")
+        messagebox.showinfo(
+            tr("Экспорт/импорт строк"),
+            tr("Экспортировано записей: {0} (одинаковые оригиналы одного говорящего — один раз).\n"
+               "Файл: {1}\n\nЗаполните переводы в файле и импортируйте его обратно этой же кнопкой.").format(
+                   len(entries), path) + note)
+
+    def do_import_xlsx(self):
+        path = filedialog.askopenfilename(
+            parent=self, title=tr("Выберите файл .XLSX"), initialdir=self.export_dir,
+            filetypes=[(tr("Книги Excel"), "*.xlsx"), (tr("Все файлы"), "*.*")])
+        if not path:
+            return
+        try:
+            entries = xlsx_transfer.read(path)
+        except Exception as e:
+            messagebox.showerror(tr("Экспорт/импорт строк"), tr("Не удалось прочитать файл: {0}").format(e))
+            return
+        self._import_entries(entries, path)
+
+    def _import_entries(self, entries, path):
         if not entries:
             messagebox.showerror(
                 tr("Экспорт/импорт строк"),
-                tr("В файле не найдено ни одной записи вида [0001]. Проверьте, что нейросеть "
-                   "вернула файл в том же формате."))
+                tr("В файле не найдено ни одной строки с оригиналом и переводом."))
             return
         res = editor_store.evaluate_import(self.rows, entries, self.dest_code)
         applied = 0
@@ -575,4 +955,6 @@ class EditorWindow(tk.Toplevel):
                 return
             if answer and not self.apply():
                 return
+        if self.on_geometry_save:
+            self.on_geometry_save(self.winfo_width(), self.winfo_height())
         self.destroy()

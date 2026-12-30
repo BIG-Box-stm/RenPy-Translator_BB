@@ -215,5 +215,4 @@ def launch(python_root=None, languages=None, log=None):
     # ожиданием (start /wait не нужен); работает только на Windows, но
     # весь этот модуль имеет смысл только на Windows.
     creationflags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
-    subprocess.Popen(cmd, creationflags=creationflags)
-    return exe_path
+    return subprocess.Popen(cmd, creationflags=creationflags)
