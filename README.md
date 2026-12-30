@@ -8,12 +8,13 @@
 ![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-purple)
 ![Python](https://img.shields.io/badge/Python-3.*-cyan)
 
-**How to download: ** click the button [![Release](https://img.shields.io/github/v/release/BIG-Box-stm/RenPy-Translator_BB?color=brightgreen)](https://github.com/BIG-Box-stm/RenPy-Translator_BB/releases/latest), then download the «Source code (zip)» file.
+**How to download:** click the button [![Release](https://img.shields.io/github/v/release/BIG-Box-stm/RenPy-Translator_BB?color=brightgreen)](https://github.com/BIG-Box-stm/RenPy-Translator_BB/releases/latest), then download the «Source code (zip)» file.
 
-**See the quick start guide: ** [![Quick Start en](https://img.shields.io/badge/Quick_Start_Guide-en-orange)](QUICKSTART-en.md) [![Quick Start ru](https://img.shields.io/badge/Quick_Start_Guide-ru-orange)](QUICKSTART-ru.md)
+**See the quick start guide:** [![Quick Start en](https://img.shields.io/badge/Quick_Start_Guide-en-orange)](QUICKSTART-en.md) [![Quick Start ru](https://img.shields.io/badge/Quick_Start_Guide-ru-orange)](QUICKSTART-ru.md)
 
-**Версия README на Русском языке: ** [![README-ru](https://img.shields.io/badge/README-ru-orange)](README-ru.md)
-**Посмотрите мои уже готовые переводы Ren'Py на русский язык: ** [![Google Drive](https://img.shields.io/badge/Google_Drive-ru-00A876)](https://drive.google.com/drive/folders/1Bm7P3BoA91cWhSGhjkno40WBqQ_sy1J9?usp=sharing)
+**Версия README на Русском языке:** [![README-ru](https://img.shields.io/badge/README-ru-orange)](README-ru.md)
+
+**Посмотрите мои уже готовые переводы Ren'Py на русский язык:** [![Google Drive](https://img.shields.io/badge/Google_Drive-ru-00A876)](https://drive.google.com/drive/folders/1Bm7P3BoA91cWhSGhjkno40WBqQ_sy1J9?usp=sharing)
 
 </div>
 
